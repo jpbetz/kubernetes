@@ -351,6 +351,24 @@ type Validations struct {
 	// validators). Deferred callbacks may return further deferred validations,
 	// which will be processed iteratively until exhaustion.
 	Deferred []DeferredGen
+
+	// DropFieldRules records any +k8s:dropField rules on this field along with
+	// their gating options (e.g. from +k8s:ifDisabled(Gate)=+k8s:dropField).
+	// It is metadata for the field-dropping generator and is never emitted by
+	// the validation emitter.
+	DropFieldRules []DropFieldRule
+}
+
+// DropOption is a single option condition gating a +k8s:dropField rule.
+type DropOption struct {
+	Option  string
+	Enabled bool
+}
+
+// DropFieldRule records a single +k8s:dropField rule on a field and the
+// option conditions under which the field should be dropped.
+type DropFieldRule struct {
+	Options []DropOption
 }
 
 func (v *Validations) Empty() bool {
@@ -388,6 +406,7 @@ func (v *Validations) Add(o Validations) {
 	v.OpaqueType = v.OpaqueType || o.OpaqueType
 	v.OpaqueKeyType = v.OpaqueKeyType || o.OpaqueKeyType
 	v.OpaqueValType = v.OpaqueValType || o.OpaqueValType
+	v.DropFieldRules = append(v.DropFieldRules, o.DropFieldRules...)
 }
 
 // Clone returns a copy of v with new slices for its slice fields.
