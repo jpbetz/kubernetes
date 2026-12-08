@@ -17,6 +17,7 @@ limitations under the License.
 package kubeapiserver
 
 import (
+	"fmt"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -108,14 +109,16 @@ type StorageFactoryConfig struct {
 	Serializer                runtime.StorageSerializer
 	ResourceEncodingOverrides []schema.GroupVersionResource
 	EtcdServersOverrides      []string
+	StoragePools              map[string]serverstorage.StoragePool
+	PoolOverrides             map[schema.GroupResource]string
 }
 
-// Complete completes the StorageFactoryConfig with provided etcdOptions returning completedStorageFactoryConfig.
-// This method mutates the receiver (StorageFactoryConfig).  It must never mutate the inputs.
 func (c *StorageFactoryConfig) Complete(etcdOptions *serveroptions.EtcdOptions) *completedStorageFactoryConfig {
 	c.StorageConfig = etcdOptions.StorageConfig
 	c.DefaultStorageMediaType = etcdOptions.DefaultStorageMediaType
 	c.EtcdServersOverrides = etcdOptions.EtcdServersOverrides
+	c.StoragePools = etcdOptions.StoragePools
+	c.PoolOverrides = etcdOptions.PoolOverrides
 	return &completedStorageFactoryConfig{c}
 }
 
@@ -157,6 +160,22 @@ func (c *completedStorageFactoryConfig) New() (*serverstorage.DefaultStorageFact
 
 		servers := strings.Split(tokens[1], ";")
 		storageFactory.SetEtcdLocation(groupResource, servers)
+	}
+
+	if len(c.StoragePools) > 0 {
+		for _, pool := range c.StoragePools {
+			storageFactory.AddStoragePool(pool)
+		}
+		for gr, poolName := range c.PoolOverrides {
+			pool, ok := c.StoragePools[poolName]
+			if !ok {
+				return nil, fmt.Errorf("override for resource %s references unknown storage pool %q", gr, poolName)
+			}
+			storageFactory.SetStoragePool(gr, pool)
+		}
+		if err := storageFactory.ValidateCohabitatingPools(); err != nil {
+			return nil, err
+		}
 	}
 	return storageFactory, nil
 }

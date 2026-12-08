@@ -30,6 +30,7 @@ import (
 // All generated defaulters are covering - they call all nested defaulters.
 func RegisterDefaults(scheme *runtime.Scheme) error {
 	scheme.AddTypeDefaultingFunc(&AuthorizationConfiguration{}, func(obj interface{}) { SetObjectDefaults_AuthorizationConfiguration(obj.(*AuthorizationConfiguration)) })
+	scheme.AddTypeDefaultingFunc(&EtcdStorageConfiguration{}, func(obj interface{}) { SetObjectDefaults_EtcdStorageConfiguration(obj.(*EtcdStorageConfiguration)) })
 	return nil
 }
 
@@ -39,5 +40,12 @@ func SetObjectDefaults_AuthorizationConfiguration(in *AuthorizationConfiguration
 		if a.Webhook != nil {
 			SetDefaults_WebhookConfiguration(a.Webhook)
 		}
+	}
+}
+
+func SetObjectDefaults_EtcdStorageConfiguration(in *EtcdStorageConfiguration) {
+	for i := range in.Pools {
+		a := &in.Pools[i]
+		SetDefaults_EtcdPoolConfig(&a.Etcd)
 	}
 }

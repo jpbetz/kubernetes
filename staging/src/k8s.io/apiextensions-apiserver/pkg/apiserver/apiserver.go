@@ -25,6 +25,7 @@ import (
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/install"
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1alpha1"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	"k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
@@ -36,7 +37,9 @@ import (
 	openapicontroller "k8s.io/apiextensions-apiserver/pkg/controller/openapi"
 	openapiv3controller "k8s.io/apiextensions-apiserver/pkg/controller/openapiv3"
 	"k8s.io/apiextensions-apiserver/pkg/controller/status"
+	"k8s.io/apiextensions-apiserver/pkg/controller/storagebinding"
 	"k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition"
+	"k8s.io/apiextensions-apiserver/pkg/registry/customresourcestoragebinding"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -44,11 +47,14 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/endpoints/discovery"
 	"k8s.io/apiserver/pkg/endpoints/discovery/aggregated"
+	genericfeatures "k8s.io/apiserver/pkg/features"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	serverstorage "k8s.io/apiserver/pkg/server/storage"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/util/webhook"
+	coordinationv1informers "k8s.io/client-go/informers/coordination/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -143,12 +149,20 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 		GenericAPIServer: genericServer,
 	}
 
+	var storageBindingController *storagebinding.Controller
+	initialPoolResolver := func(group, plural string) string {
+		if storageBindingController == nil {
+			return ""
+		}
+		return storageBindingController.ResolveInitialPool(group, plural)
+	}
+
 	apiResourceConfig := c.GenericConfig.MergedResourceConfig
 	apiGroupInfo := genericapiserver.NewDefaultAPIGroupInfo(apiextensions.GroupName, Scheme, metav1.ParameterCodec, Codecs)
 	storage := map[string]rest.Storage{}
 	// customresourcedefinitions
 	if resource := "customresourcedefinitions"; apiResourceConfig.ResourceEnabled(v1.SchemeGroupVersion.WithResource(resource)) {
-		customResourceDefinitionStorage, err := customresourcedefinition.NewREST(Scheme, c.GenericConfig.RESTOptionsGetter)
+		customResourceDefinitionStorage, err := customresourcedefinition.NewRESTWithInitialPoolResolver(Scheme, c.GenericConfig.RESTOptionsGetter, initialPoolResolver)
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +171,23 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 	}
 	if len(storage) > 0 {
 		apiGroupInfo.VersionedResourcesStorageMap[v1.SchemeGroupVersion.Version] = storage
+	}
+
+	storageBindingsEnabled := false
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools) {
+		v1alpha1Storage := map[string]rest.Storage{}
+		if resource := "customresourcestoragebindings"; apiResourceConfig.ResourceEnabled(v1alpha1.SchemeGroupVersion.WithResource(resource)) {
+			bindingStorage, err := customresourcestoragebinding.NewREST(Scheme, v1alpha1RESTOptionsGetter{delegate: c.GenericConfig.RESTOptionsGetter})
+			if err != nil {
+				return nil, err
+			}
+			v1alpha1Storage[resource] = bindingStorage
+			v1alpha1Storage[resource+"/status"] = customresourcestoragebinding.NewStatusREST(Scheme, bindingStorage)
+			storageBindingsEnabled = true
+		}
+		if len(v1alpha1Storage) > 0 {
+			apiGroupInfo.VersionedResourcesStorageMap[v1alpha1.SchemeGroupVersion.Version] = v1alpha1Storage
+		}
 	}
 
 	if err := s.GenericAPIServer.InstallAPIGroup(&apiGroupInfo); err != nil {
@@ -205,6 +236,7 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 	if err != nil {
 		return nil, err
 	}
+	crdHandler.SetCRDClient(crdClient.ApiextensionsV1())
 	s.GenericAPIServer.Handler.NonGoRestfulMux.Handle("/apis", crdHandler)
 	s.GenericAPIServer.Handler.NonGoRestfulMux.HandlePrefix("/apis/", crdHandler)
 	s.GenericAPIServer.RegisterDestroyFunc(crdHandler.destroy)
@@ -222,6 +254,25 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 		crdClient.ApiextensionsV1(),
 		crdHandler,
 	)
+
+	if storageBindingsEnabled {
+		var leaseInformer coordinationv1informers.LeaseInformer
+		if c.GenericConfig.SharedInformerFactory != nil {
+			leaseInformer = c.GenericConfig.SharedInformerFactory.Coordination().V1().Leases()
+		}
+		var localPools storagebinding.LocalPoolInfo
+		if pg, ok := c.ExtraConfig.CRDRESTOptionsGetter.(StoragePoolRESTOptionsGetter); ok {
+			localPools = pg
+		}
+		storageBindingController = storagebinding.NewController(
+			s.Informers.Apiextensions().V1alpha1().CustomResourceStorageBindings(),
+			s.Informers.Apiextensions().V1().CustomResourceDefinitions(),
+			leaseInformer,
+			crdClient,
+			localPools,
+			s.GenericAPIServer.APIServerID,
+		)
+	}
 
 	s.GenericAPIServer.AddPostStartHookOrDie("start-apiextensions-informers", func(hookContext genericapiserver.PostStartHookContext) error {
 		s.Informers.Start(hookContext.Done())
@@ -249,6 +300,9 @@ func (c completedConfig) New(delegationTarget genericapiserver.DelegationTarget)
 		go nonStructuralSchemaController.RunWithContext(5, hookContext)
 		go apiApprovalController.RunWithContext(5, hookContext)
 		go finalizingController.RunWithContext(5, hookContext)
+		if storageBindingController != nil {
+			go storageBindingController.Run(hookContext)
+		}
 
 		discoverySyncedCh := make(chan struct{})
 		go discoveryController.Run(hookContext.Done(), discoverySyncedCh)

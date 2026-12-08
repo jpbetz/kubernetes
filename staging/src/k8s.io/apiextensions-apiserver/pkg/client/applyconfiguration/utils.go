@@ -20,8 +20,10 @@ package applyconfiguration
 
 import (
 	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	v1alpha1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1alpha1"
 	v1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/apiextensions/v1"
+	apiextensionsv1alpha1 "k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/apiextensions/v1alpha1"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/apiextensions/v1beta1"
 	internal "k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/internal"
 	runtime "k8s.io/apimachinery/pkg/runtime"
@@ -48,6 +50,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiextensionsv1.CustomResourceDefinitionSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CustomResourceDefinitionStatus"):
 		return &apiextensionsv1.CustomResourceDefinitionStatusApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("CustomResourceDefinitionStorageStatus"):
+		return &apiextensionsv1.CustomResourceDefinitionStorageStatusApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CustomResourceDefinitionVersion"):
 		return &apiextensionsv1.CustomResourceDefinitionVersionApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("CustomResourceSubresources"):
@@ -71,6 +75,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 	case v1.SchemeGroupVersion.WithKind("WebhookConversion"):
 		return &apiextensionsv1.WebhookConversionApplyConfiguration{}
 
+		// Group=apiextensions.k8s.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("CustomResourceStorageBinding"):
+		return &apiextensionsv1alpha1.CustomResourceStorageBindingApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CustomResourceStorageBindingSpec"):
+		return &apiextensionsv1alpha1.CustomResourceStorageBindingSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CustomResourceStorageBindingStatus"):
+		return &apiextensionsv1alpha1.CustomResourceStorageBindingStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("CustomResourceStorageMatch"):
+		return &apiextensionsv1alpha1.CustomResourceStorageMatchApplyConfiguration{}
+
 		// Group=apiextensions.k8s.io, Version=v1beta1
 	case v1beta1.SchemeGroupVersion.WithKind("CustomResourceColumnDefinition"):
 		return &apiextensionsv1beta1.CustomResourceColumnDefinitionApplyConfiguration{}
@@ -86,6 +100,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiextensionsv1beta1.CustomResourceDefinitionSpecApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("CustomResourceDefinitionStatus"):
 		return &apiextensionsv1beta1.CustomResourceDefinitionStatusApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("CustomResourceDefinitionStorageStatus"):
+		return &apiextensionsv1beta1.CustomResourceDefinitionStorageStatusApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("CustomResourceDefinitionVersion"):
 		return &apiextensionsv1beta1.CustomResourceDefinitionVersionApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("CustomResourceSubresources"):

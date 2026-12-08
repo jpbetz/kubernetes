@@ -82,6 +82,7 @@ import (
 	storagemigrationv1 "k8s.io/api/storagemigration/v1"
 	storagemigrationv1beta1 "k8s.io/api/storagemigration/v1beta1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1alpha1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1alpha1"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	resource "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1350,6 +1351,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		apiextensionsv1.CustomResourceDefinitionNames{}.OpenAPIModelName():                                              schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionNames(ref),
 		apiextensionsv1.CustomResourceDefinitionSpec{}.OpenAPIModelName():                                               schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionSpec(ref),
 		apiextensionsv1.CustomResourceDefinitionStatus{}.OpenAPIModelName():                                             schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionStatus(ref),
+		apiextensionsv1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName():                                      schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionStorageStatus(ref),
 		apiextensionsv1.CustomResourceDefinitionVersion{}.OpenAPIModelName():                                            schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionVersion(ref),
 		apiextensionsv1.CustomResourceSubresourceScale{}.OpenAPIModelName():                                             schema_pkg_apis_apiextensions_v1_CustomResourceSubresourceScale(ref),
 		apiextensionsv1.CustomResourceSubresourceStatus{}.OpenAPIModelName():                                            schema_pkg_apis_apiextensions_v1_CustomResourceSubresourceStatus(ref),
@@ -1366,6 +1368,11 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		apiextensionsv1.ValidationRule{}.OpenAPIModelName():                                                             schema_pkg_apis_apiextensions_v1_ValidationRule(ref),
 		apiextensionsv1.WebhookClientConfig{}.OpenAPIModelName():                                                        schema_pkg_apis_apiextensions_v1_WebhookClientConfig(ref),
 		apiextensionsv1.WebhookConversion{}.OpenAPIModelName():                                                          schema_pkg_apis_apiextensions_v1_WebhookConversion(ref),
+		apiextensionsv1alpha1.CustomResourceStorageBinding{}.OpenAPIModelName():                                         schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBinding(ref),
+		apiextensionsv1alpha1.CustomResourceStorageBindingList{}.OpenAPIModelName():                                     schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingList(ref),
+		apiextensionsv1alpha1.CustomResourceStorageBindingSpec{}.OpenAPIModelName():                                     schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingSpec(ref),
+		apiextensionsv1alpha1.CustomResourceStorageBindingStatus{}.OpenAPIModelName():                                   schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingStatus(ref),
+		apiextensionsv1alpha1.CustomResourceStorageMatch{}.OpenAPIModelName():                                           schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageMatch(ref),
 		apiextensionsv1beta1.ConversionRequest{}.OpenAPIModelName():                                                     schema_pkg_apis_apiextensions_v1beta1_ConversionRequest(ref),
 		apiextensionsv1beta1.ConversionResponse{}.OpenAPIModelName():                                                    schema_pkg_apis_apiextensions_v1beta1_ConversionResponse(ref),
 		apiextensionsv1beta1.ConversionReview{}.OpenAPIModelName():                                                      schema_pkg_apis_apiextensions_v1beta1_ConversionReview(ref),
@@ -1377,6 +1384,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		apiextensionsv1beta1.CustomResourceDefinitionNames{}.OpenAPIModelName():                                         schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionNames(ref),
 		apiextensionsv1beta1.CustomResourceDefinitionSpec{}.OpenAPIModelName():                                          schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionSpec(ref),
 		apiextensionsv1beta1.CustomResourceDefinitionStatus{}.OpenAPIModelName():                                        schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionStatus(ref),
+		apiextensionsv1beta1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName():                                 schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionStorageStatus(ref),
 		apiextensionsv1beta1.CustomResourceDefinitionVersion{}.OpenAPIModelName():                                       schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionVersion(ref),
 		apiextensionsv1beta1.CustomResourceSubresourceScale{}.OpenAPIModelName():                                        schema_pkg_apis_apiextensions_v1beta1_CustomResourceSubresourceScale(ref),
 		apiextensionsv1beta1.CustomResourceSubresourceStatus{}.OpenAPIModelName():                                       schema_pkg_apis_apiextensions_v1beta1_CustomResourceSubresourceStatus(ref),
@@ -63482,11 +63490,40 @@ func schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionStatus(ref common.
 							Format:      "int64",
 						},
 					},
+					"storage": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref(apiextensionsv1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			apiextensionsv1.CustomResourceDefinitionCondition{}.OpenAPIModelName(), apiextensionsv1.CustomResourceDefinitionNames{}.OpenAPIModelName()},
+			apiextensionsv1.CustomResourceDefinitionCondition{}.OpenAPIModelName(), apiextensionsv1.CustomResourceDefinitionNames{}.OpenAPIModelName(), apiextensionsv1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1_CustomResourceDefinitionStorageStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"pool": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -64354,6 +64391,188 @@ func schema_pkg_apis_apiextensions_v1_WebhookConversion(ref common.ReferenceCall
 	}
 }
 
+func schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBinding(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(apiextensionsv1alpha1.CustomResourceStorageBindingSpec{}.OpenAPIModelName()),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(apiextensionsv1alpha1.CustomResourceStorageBindingStatus{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"spec"},
+			},
+		},
+		Dependencies: []string{
+			apiextensionsv1alpha1.CustomResourceStorageBindingSpec{}.OpenAPIModelName(), apiextensionsv1alpha1.CustomResourceStorageBindingStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(apiextensionsv1alpha1.CustomResourceStorageBinding{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			apiextensionsv1alpha1.CustomResourceStorageBinding{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"match": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(apiextensionsv1alpha1.CustomResourceStorageMatch{}.OpenAPIModelName()),
+						},
+					},
+					"poolName": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+				},
+				Required: []string{"match", "poolName"},
+			},
+		},
+		Dependencies: []string{
+			apiextensionsv1alpha1.CustomResourceStorageMatch{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageBindingStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			metav1.Condition{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1alpha1_CustomResourceStorageMatch(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"group": {
+						SchemaProps: spec.SchemaProps{
+							Default: "",
+							Type:    []string{"string"},
+							Format:  "",
+						},
+					},
+					"resource": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+				Required: []string{"group"},
+			},
+		},
+	}
+}
+
 func schema_pkg_apis_apiextensions_v1beta1_ConversionRequest(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -65030,11 +65249,40 @@ func schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionStatus(ref co
 							Format:      "int64",
 						},
 					},
+					"storage": {
+						SchemaProps: spec.SchemaProps{
+							Ref: ref(apiextensionsv1beta1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName()),
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			apiextensionsv1beta1.CustomResourceDefinitionCondition{}.OpenAPIModelName(), apiextensionsv1beta1.CustomResourceDefinitionNames{}.OpenAPIModelName()},
+			apiextensionsv1beta1.CustomResourceDefinitionCondition{}.OpenAPIModelName(), apiextensionsv1beta1.CustomResourceDefinitionNames{}.OpenAPIModelName(), apiextensionsv1beta1.CustomResourceDefinitionStorageStatus{}.OpenAPIModelName()},
+	}
+}
+
+func schema_pkg_apis_apiextensions_v1beta1_CustomResourceDefinitionStorageStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Type: []string{"object"},
+				Properties: map[string]spec.Schema{
+					"pool": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"string"},
+							Format: "",
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

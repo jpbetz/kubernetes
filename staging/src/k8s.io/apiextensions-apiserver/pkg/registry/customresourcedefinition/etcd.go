@@ -42,7 +42,11 @@ type REST struct {
 
 // NewREST returns a RESTStorage object that will work against API services.
 func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter) (*REST, error) {
-	strategy := NewStrategy(scheme)
+	return NewRESTWithInitialPoolResolver(scheme, optsGetter, nil)
+}
+
+func NewRESTWithInitialPoolResolver(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter, initialPoolResolver func(group, plural string) string) (*REST, error) {
+	strategy := NewStrategyWithInitialPoolResolver(scheme, initialPoolResolver)
 
 	store := &genericregistry.Store{
 		NewFunc:                   func() runtime.Object { return &apiextensions.CustomResourceDefinition{} },

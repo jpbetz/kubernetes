@@ -86,6 +86,17 @@ func CreateMonitor(c storagebackend.Config) (metrics.Monitor, error) {
 	}
 }
 
+func GetClusterID(ctx context.Context, c storagebackend.Config) (uint64, error) {
+	switch c.Type {
+	case storagebackend.StorageTypeETCD2:
+		return 0, fmt.Errorf("%s is no longer a supported storage backend", c.Type)
+	case storagebackend.StorageTypeUnset, storagebackend.StorageTypeETCD3:
+		return getETCD3ClusterID(ctx, c)
+	default:
+		return 0, fmt.Errorf("unknown storage type: %s", c.Type)
+	}
+}
+
 // Prober is an interface that defines the Probe function for doing etcd readiness/liveness checks.
 type Prober interface {
 	Probe(ctx context.Context) error

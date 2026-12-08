@@ -66,6 +66,27 @@ type ResourceTransformers interface {
 	TransformerForResource(resource schema.GroupResource) Transformer
 }
 
+type WriteEncryptionChecker interface {
+	EncryptsOnWrite() bool
+}
+
+func IsResourceEncrypted(transformers ResourceTransformers, resource schema.GroupResource) bool {
+	if transformers == nil {
+		return false
+	}
+	return TransformerEncryptsOnWrite(transformers.TransformerForResource(resource))
+}
+
+func TransformerEncryptsOnWrite(t Transformer) bool {
+	if t == nil {
+		return false
+	}
+	if checker, ok := t.(WriteEncryptionChecker); ok {
+		return checker.EncryptsOnWrite()
+	}
+	return true
+}
+
 // DefaultContext is a simple implementation of Context for a slice of bytes.
 type DefaultContext []byte
 
@@ -84,6 +105,11 @@ type prefixTransformers struct {
 }
 
 var _ Transformer = &prefixTransformers{}
+var _ WriteEncryptionChecker = &prefixTransformers{}
+
+func (t *prefixTransformers) EncryptsOnWrite() bool {
+	return len(t.transformers) > 0 && len(t.transformers[0].Prefix) > 0
+}
 
 // NewPrefixTransformers supports the Transformer interface by checking the incoming data against the provided
 // prefixes in order. The first matching prefix will be used to transform the value (the prefix is stripped

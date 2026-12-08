@@ -62,7 +62,7 @@ var (
 				4, 5, 6, 8, 10, 15, 20, 30, 45, 60},
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
-		[]string{"operation", "group", "resource"},
+		[]string{"operation", "group", "resource", "pool"},
 	)
 	etcdRequestCounts = compbasemetrics.NewCounterVec(
 		&compbasemetrics.CounterOpts{
@@ -70,7 +70,7 @@ var (
 			Help:           "Etcd request counts for each operation and object type.",
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
-		[]string{"operation", "group", "resource"},
+		[]string{"operation", "group", "resource", "pool"},
 	)
 	etcdRequestErrorCounts = compbasemetrics.NewCounterVec(
 		&compbasemetrics.CounterOpts{
@@ -78,7 +78,16 @@ var (
 			Help:           "Etcd failed request counts for each operation and object type. Reason response to grpc status, or transaction conflict.",
 			StabilityLevel: compbasemetrics.ALPHA,
 		},
-		[]string{"operation", "group", "resource", "reason"},
+		[]string{"operation", "group", "resource", "reason", "pool"},
+	)
+	storagePoolHealthy = compbasemetrics.NewGaugeVec(
+		&compbasemetrics.GaugeOpts{
+			Namespace:      "apiserver",
+			Name:           "storage_pool_healthy",
+			Help:           "Health status of configured etcd storage pools (1 = healthy, 0 = unhealthy).",
+			StabilityLevel: compbasemetrics.ALPHA,
+		},
+		[]string{"pool"},
 	)
 	objectCounts = compbasemetrics.NewGaugeVec(
 		&compbasemetrics.GaugeOpts{
@@ -185,6 +194,7 @@ func Register() {
 		legacyregistry.MustRegister(etcdLeaseObjectCounts)
 		legacyregistry.MustRegister(decodeErrorCounts)
 		legacyregistry.MustRegister(listLatency)
+		legacyregistry.MustRegister(storagePoolHealthy)
 	})
 }
 
@@ -215,11 +225,23 @@ func DeleteStoreStats(groupResource schema.GroupResource) {
 // RecordEtcdRequest updates and sets the etcd_request_duration_seconds,
 // etcd_request_total, etcd_request_errors_total metrics.
 func RecordEtcdRequest(verb string, groupResource schema.GroupResource, err error, startTime time.Time) {
-	etcdRequestLatency.WithLabelValues(verb, groupResource.Group, groupResource.Resource).Observe(sinceInSeconds(startTime))
-	etcdRequestCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource).Inc()
+	RecordEtcdRequestWithPool(verb, groupResource, "", err, startTime)
+}
+
+func RecordEtcdRequestWithPool(verb string, groupResource schema.GroupResource, pool string, err error, startTime time.Time) {
+	etcdRequestLatency.WithLabelValues(verb, groupResource.Group, groupResource.Resource, pool).Observe(sinceInSeconds(startTime))
+	etcdRequestCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource, pool).Inc()
 	if err != nil {
-		etcdRequestErrorCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource, errorReason(err)).Inc()
+		etcdRequestErrorCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource, errorReason(err), pool).Inc()
 	}
+}
+
+func RecordStoragePoolHealth(pool string, healthy bool) {
+	val := 0.0
+	if healthy {
+		val = 1.0
+	}
+	storagePoolHealthy.WithLabelValues(pool).Set(val)
 }
 
 func errorReason(err error) string {
@@ -362,37 +384,43 @@ func (c *monitorCollector) CollectWithStability(ch chan<- compbasemetrics.Metric
 type OperationLatencyTracker struct {
 	verb          string
 	groupResource schema.GroupResource
+	pool          string
 	latency       compbasemetrics.ObserverMetric
 	requests      compbasemetrics.CounterMetric
 }
 
-// NewOperationLatencyTracker pre-materializes etcd request metrics for a specific verb and groupResource.
 func NewOperationLatencyTracker(verb string, groupResource schema.GroupResource) *OperationLatencyTracker {
+	return NewOperationLatencyTrackerWithPool(verb, groupResource, "")
+}
+
+func NewOperationLatencyTrackerWithPool(verb string, groupResource schema.GroupResource, pool string) *OperationLatencyTracker {
 	return &OperationLatencyTracker{
 		verb:          verb,
 		groupResource: groupResource,
-		latency:       etcdRequestLatency.WithLabelValues(verb, groupResource.Group, groupResource.Resource),
-		requests:      etcdRequestCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource),
+		pool:          pool,
+		latency:       etcdRequestLatency.WithLabelValues(verb, groupResource.Group, groupResource.Resource, pool),
+		requests:      etcdRequestCounts.WithLabelValues(verb, groupResource.Group, groupResource.Resource, pool),
 	}
 }
 
-// Record records latency, request count, and error count if applicable.
 func (t *OperationLatencyTracker) Record(err error, startTime time.Time) {
 	t.latency.Observe(sinceInSeconds(startTime))
 	t.requests.Inc()
 	if err != nil {
-		etcdRequestErrorCounts.WithLabelValues(t.verb, t.groupResource.Group, t.groupResource.Resource, errorReason(err)).Inc()
+		etcdRequestErrorCounts.WithLabelValues(t.verb, t.groupResource.Group, t.groupResource.Resource, errorReason(err), t.pool).Inc()
 	}
 }
 
-// EtcdMetricsTracker holds pre-materialized metric trackers for etcd3 storage operations.
 type EtcdMetricsTracker struct {
 	Get *OperationLatencyTracker
 }
 
-// NewEtcdMetricsTracker initializes pre-materialized metric trackers for a given GroupResource.
 func NewEtcdMetricsTracker(groupResource schema.GroupResource) *EtcdMetricsTracker {
+	return NewEtcdMetricsTrackerWithPool(groupResource, "")
+}
+
+func NewEtcdMetricsTrackerWithPool(groupResource schema.GroupResource, pool string) *EtcdMetricsTracker {
 	return &EtcdMetricsTracker{
-		Get: NewOperationLatencyTracker("get", groupResource),
+		Get: NewOperationLatencyTrackerWithPool("get", groupResource, pool),
 	}
 }

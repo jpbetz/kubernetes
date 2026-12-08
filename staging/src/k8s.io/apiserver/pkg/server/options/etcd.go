@@ -20,11 +20,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/spf13/pflag"
 
@@ -32,6 +34,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	apiserverload "k8s.io/apiserver/pkg/apis/apiserver/load"
+	apiservervalidation "k8s.io/apiserver/pkg/apis/apiserver/validation"
+	genericfeatures "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	"k8s.io/apiserver/pkg/server"
@@ -40,10 +45,12 @@ import (
 	encryptionconfigcontroller "k8s.io/apiserver/pkg/server/options/encryptionconfig/controller"
 	encryptionconfigmetrics "k8s.io/apiserver/pkg/server/options/encryptionconfig/metrics"
 	serverstorage "k8s.io/apiserver/pkg/server/storage"
+	"k8s.io/apiserver/pkg/storage/etcd3"
 	"k8s.io/apiserver/pkg/storage/etcd3/metrics"
 	"k8s.io/apiserver/pkg/storage/storagebackend"
 	storagefactory "k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	storagevalue "k8s.io/apiserver/pkg/storage/value"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 )
 
@@ -52,7 +59,11 @@ type EtcdOptions struct {
 	EncryptionProviderConfigFilepath        string
 	EncryptionProviderConfigAutomaticReload bool
 
-	EtcdServersOverrides []string
+	EtcdServersOverrides  []string
+	EtcdStorageConfigFile string
+	DefaultPoolName       string
+	StoragePools          map[string]serverstorage.StoragePool
+	PoolOverrides         map[schema.GroupResource]string
 
 	// To enable protobuf as storage format, it is enough
 	// to set it to "application/vnd.kubernetes.protobuf".
@@ -68,6 +79,25 @@ type EtcdOptions struct {
 	// SkipHealthEndpoints, when true, causes the Apply methods to not set up health endpoints.
 	// This allows multiple invocations of the Apply methods without duplication of said endpoints.
 	SkipHealthEndpoints bool
+}
+
+var etcdFlagSets sync.Map
+
+func recordEtcdFlagSet(s *EtcdOptions, fs *pflag.FlagSet) {
+	wp := weak.Make(s)
+	etcdFlagSets.Store(wp, fs)
+	goruntime.AddCleanup(s, func(k weak.Pointer[EtcdOptions]) {
+		etcdFlagSets.Delete(k)
+	}, wp)
+}
+
+func getEtcdFlagSet(s *EtcdOptions) *pflag.FlagSet {
+	if v, ok := etcdFlagSets.Load(weak.Make(s)); ok {
+		if fs, ok := v.(*pflag.FlagSet); ok {
+			return fs
+		}
+	}
+	return nil
 }
 
 var storageTypes = sets.NewString(
@@ -86,6 +116,101 @@ func NewEtcdOptions(backendConfig *storagebackend.Config) *EtcdOptions {
 	return options
 }
 
+var conflictingEtcdFlags = []string{
+	"etcd-servers",
+	"etcd-servers-overrides",
+	"etcd-prefix",
+	"etcd-keyfile",
+	"etcd-certfile",
+	"etcd-cafile",
+	"etcd-compaction-interval",
+	"etcd-healthcheck-timeout",
+	"etcd-readycheck-timeout",
+	"etcd-db-metric-poll-interval",
+	"storage-backend",
+	"lease-reuse-duration-seconds",
+}
+
+func (s *EtcdOptions) Complete() error {
+	if s == nil || s.EtcdStorageConfigFile == "" || len(s.StoragePools) > 0 {
+		return nil
+	}
+	cfg, err := apiserverload.LoadEtcdStorageConfigurationFromFile(s.EtcdStorageConfigFile)
+	if err != nil {
+		return fmt.Errorf("failed to load --etcd-storage-config %q: %w", s.EtcdStorageConfigFile, err)
+	}
+
+	pools := make(map[string]serverstorage.StoragePool, len(cfg.Pools))
+	for _, p := range cfg.Pools {
+		sc := s.StorageConfig
+		sc.Type = storagebackend.StorageTypeETCD3
+		sc.Prefix = p.Etcd.Prefix
+		sc.Transport.ServerList = append([]string(nil), p.Etcd.Servers...)
+		sc.Transport.TrustedCAFile = ""
+		sc.Transport.CertFile = ""
+		sc.Transport.KeyFile = ""
+		if p.Etcd.TLS != nil {
+			sc.Transport.TrustedCAFile = p.Etcd.TLS.CAFile
+			sc.Transport.CertFile = p.Etcd.TLS.CertFile
+			sc.Transport.KeyFile = p.Etcd.TLS.KeyFile
+		}
+		if p.Etcd.CompactionInterval != nil {
+			sc.CompactionInterval = p.Etcd.CompactionInterval.Duration
+		}
+		if p.Etcd.HealthcheckTimeout != nil {
+			sc.HealthcheckTimeout = p.Etcd.HealthcheckTimeout.Duration
+		}
+		if p.Etcd.ReadycheckTimeout != nil {
+			sc.ReadycheckTimeout = p.Etcd.ReadycheckTimeout.Duration
+		}
+		if p.Etcd.DBMetricPollInterval != nil {
+			sc.DBMetricPollInterval = p.Etcd.DBMetricPollInterval.Duration
+		}
+		sc.LeaseManagerConfig = etcd3.NewDefaultLeaseManagerConfig()
+		if p.Etcd.LeaseReuseDurationSeconds != nil {
+			sc.LeaseManagerConfig.ReuseDurationSeconds = *p.Etcd.LeaseReuseDurationSeconds
+		}
+		sc.PoolName = p.Name
+		sc.RequireEncryption = p.RequireEncryption
+
+		pools[p.Name] = serverstorage.StoragePool{
+			Name:                    p.Name,
+			StorageConfig:           sc,
+			RequireEncryption:       p.RequireEncryption,
+			ExcludeFromHealthChecks: p.ExcludeFromHealthChecks,
+		}
+	}
+
+	overrides := make(map[schema.GroupResource]string)
+	for _, o := range cfg.Overrides {
+		for _, res := range o.Resources {
+			gr, err := apiservervalidation.ParseEtcdStorageOverrideResource(res)
+			if err != nil {
+				return err
+			}
+			overrides[gr] = o.Pool
+		}
+	}
+
+	s.DefaultPoolName = cfg.DefaultPool
+	s.StoragePools = pools
+	s.PoolOverrides = overrides
+	s.StorageConfig = pools[cfg.DefaultPool].StorageConfig
+	return nil
+}
+
+func (s *EtcdOptions) SetPoolTransportHooks(egressLookup storagebackend.TransportConfig) {
+	if s == nil {
+		return
+	}
+	for name, pool := range s.StoragePools {
+		pool.StorageConfig.Transport.EgressLookup = egressLookup.EgressLookup
+		pool.StorageConfig.Transport.TracerProvider = egressLookup.TracerProvider
+		pool.StorageConfig.EventsHistoryWindow = s.StorageConfig.EventsHistoryWindow
+		s.StoragePools[name] = pool
+	}
+}
+
 var storageMediaTypes = sets.New(
 	runtime.ContentTypeJSON,
 	runtime.ContentTypeYAML,
@@ -98,16 +223,33 @@ func (s *EtcdOptions) Validate() []error {
 	}
 
 	allErrors := []error{}
-	if len(s.StorageConfig.Transport.ServerList) == 0 {
-		allErrors = append(allErrors, fmt.Errorf("--etcd-servers must be specified"))
-	}
+	if s.EtcdStorageConfigFile != "" {
+		if !utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools) {
+			allErrors = append(allErrors, fmt.Errorf("--etcd-storage-config requires the %s feature gate to be enabled", genericfeatures.CustomResourceStoragePools))
+		}
+		allErrors = append(allErrors, s.validateConflictingEtcdFlags()...)
+		if _, err := apiserverload.LoadEtcdStorageConfigurationFromFile(s.EtcdStorageConfigFile); err != nil {
+			allErrors = append(allErrors, fmt.Errorf("--etcd-storage-config invalid: %w", err))
+		}
+	} else if len(s.StoragePools) > 0 {
+		if !utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools) {
+			allErrors = append(allErrors, fmt.Errorf("storage pools require the %s feature gate to be enabled", genericfeatures.CustomResourceStoragePools))
+		}
+		if _, ok := s.StoragePools[s.DefaultPoolName]; !ok {
+			allErrors = append(allErrors, fmt.Errorf("default storage pool %q is not configured", s.DefaultPoolName))
+		}
+	} else {
+		if len(s.StorageConfig.Transport.ServerList) == 0 {
+			allErrors = append(allErrors, fmt.Errorf("--etcd-servers must be specified"))
+		}
 
-	if s.StorageConfig.Type != storagebackend.StorageTypeUnset && !storageTypes.Has(s.StorageConfig.Type) {
-		allErrors = append(allErrors, fmt.Errorf("--storage-backend invalid, allowed values: %s. If not specified, it will default to 'etcd3'", strings.Join(storageTypes.List(), ", ")))
-	}
+		if s.StorageConfig.Type != storagebackend.StorageTypeUnset && !storageTypes.Has(s.StorageConfig.Type) {
+			allErrors = append(allErrors, fmt.Errorf("--storage-backend invalid, allowed values: %s. If not specified, it will default to 'etcd3'", strings.Join(storageTypes.List(), ", ")))
+		}
 
-	if _, err := ParseEtcdServersOverrides(s.EtcdServersOverrides); err != nil {
-		allErrors = append(allErrors, err)
+		if _, err := ParseEtcdServersOverrides(s.EtcdServersOverrides); err != nil {
+			allErrors = append(allErrors, err)
+		}
 	}
 
 	if len(s.EncryptionProviderConfigFilepath) == 0 && s.EncryptionProviderConfigAutomaticReload {
@@ -121,11 +263,67 @@ func (s *EtcdOptions) Validate() []error {
 	return allErrors
 }
 
+func (s *EtcdOptions) validateConflictingEtcdFlags() []error {
+	var errs []error
+	if fs := getEtcdFlagSet(s); fs != nil {
+		for _, name := range conflictingEtcdFlags {
+			if f := fs.Lookup(name); f != nil && f.Changed {
+				errs = append(errs, fmt.Errorf("--%s cannot be used together with --etcd-storage-config", name))
+			}
+		}
+		return errs
+	}
+	if len(s.StorageConfig.Transport.ServerList) > 0 && len(s.StoragePools) == 0 {
+		errs = append(errs, fmt.Errorf("--etcd-servers cannot be used together with --etcd-storage-config"))
+	}
+	if len(s.EtcdServersOverrides) > 0 {
+		errs = append(errs, fmt.Errorf("--etcd-servers-overrides cannot be used together with --etcd-storage-config"))
+	}
+	if len(s.StoragePools) == 0 {
+		defaults := storagebackend.NewDefaultConfig("", nil)
+		if s.StorageConfig.Prefix != "" && s.StorageConfig.Prefix != "/registry" {
+			errs = append(errs, fmt.Errorf("--etcd-prefix cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.Transport.KeyFile != "" {
+			errs = append(errs, fmt.Errorf("--etcd-keyfile cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.Transport.CertFile != "" {
+			errs = append(errs, fmt.Errorf("--etcd-certfile cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.Transport.TrustedCAFile != "" {
+			errs = append(errs, fmt.Errorf("--etcd-cafile cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.Type != "" && s.StorageConfig.Type != defaults.Type {
+			errs = append(errs, fmt.Errorf("--storage-backend cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.CompactionInterval != 0 && s.StorageConfig.CompactionInterval != defaults.CompactionInterval {
+			errs = append(errs, fmt.Errorf("--etcd-compaction-interval cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.HealthcheckTimeout != 0 && s.StorageConfig.HealthcheckTimeout != defaults.HealthcheckTimeout {
+			errs = append(errs, fmt.Errorf("--etcd-healthcheck-timeout cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.ReadycheckTimeout != 0 && s.StorageConfig.ReadycheckTimeout != defaults.ReadycheckTimeout {
+			errs = append(errs, fmt.Errorf("--etcd-readycheck-timeout cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.DBMetricPollInterval != 0 && s.StorageConfig.DBMetricPollInterval != defaults.DBMetricPollInterval {
+			errs = append(errs, fmt.Errorf("--etcd-db-metric-poll-interval cannot be used together with --etcd-storage-config"))
+		}
+		if s.StorageConfig.LeaseManagerConfig.ReuseDurationSeconds != 0 && s.StorageConfig.LeaseManagerConfig.ReuseDurationSeconds != defaults.LeaseManagerConfig.ReuseDurationSeconds {
+			errs = append(errs, fmt.Errorf("--lease-reuse-duration-seconds cannot be used together with --etcd-storage-config"))
+		}
+	}
+	return errs
+}
+
 // AddFlags adds flags related to etcd storage for a specific APIServer to the specified FlagSet
 func (s *EtcdOptions) AddFlags(fs *pflag.FlagSet) {
 	if s == nil {
 		return
 	}
+	recordEtcdFlagSet(s, fs)
+
+	fs.StringVar(&s.EtcdStorageConfigFile, "etcd-storage-config", s.EtcdStorageConfigFile,
+		"The file containing structured etcd storage pool configuration (EtcdStorageConfiguration). Mutually exclusive with individual --etcd-* flags.")
 
 	fs.StringSliceVar(&s.EtcdServersOverrides, "etcd-servers-overrides", s.EtcdServersOverrides, ""+
 		"Per-resource etcd servers overrides, comma separated. The individual override "+
@@ -236,6 +434,10 @@ func (s *EtcdOptions) ApplyWithStorageFactoryTo(factory serverstorage.StorageFac
 
 	// setup encryption
 	if err := s.maybeApplyResourceTransformers(c); err != nil {
+		return err
+	}
+
+	if err := s.validatePoolEncryptionRequirements(c.ResourceTransformers); err != nil {
 		return err
 	}
 
@@ -418,7 +620,23 @@ func addHealthChecksWithoutLivez(c *server.Config, healthChecks ...healthz.Healt
 	c.ReadyzChecks = append(c.ReadyzChecks, healthChecks...)
 }
 
+func (s *EtcdOptions) validatePoolEncryptionRequirements(transformers storagevalue.ResourceTransformers) error {
+	for gr, poolName := range s.PoolOverrides {
+		pool, ok := s.StoragePools[poolName]
+		if !ok || !pool.RequireEncryption {
+			continue
+		}
+		if !storagevalue.IsResourceEncrypted(transformers, gr) {
+			return fmt.Errorf("resource %s is assigned to storage pool %q which requires encryption, but no encryption provider is configured for it", gr, poolName)
+		}
+	}
+	return nil
+}
+
 func (s *EtcdOptions) addEtcdHealthEndpoint(c *server.Config) error {
+	if len(s.StoragePools) > 0 {
+		return s.addStoragePoolHealthEndpoints(c)
+	}
 	healthCheck, err := storagefactory.CreateHealthCheck(s.StorageConfig, c.DrainedNotify())
 	if err != nil {
 		return err
@@ -479,6 +697,58 @@ func (s *EtcdOptions) addEtcdHealthEndpoint(c *server.Config) error {
 	return nil
 }
 
+func (s *EtcdOptions) addStoragePoolHealthEndpoints(c *server.Config) error {
+	poolNames := make([]string, 0, len(s.StoragePools))
+	for name := range s.StoragePools {
+		poolNames = append(poolNames, name)
+	}
+	sort.Strings(poolNames)
+
+	for _, name := range poolNames {
+		pool := s.StoragePools[name]
+		poolName := name
+		healthCheck, err := storagefactory.CreateHealthCheck(pool.StorageConfig, c.DrainedNotify())
+		if err != nil {
+			return err
+		}
+
+		if pool.ExcludeFromHealthChecks {
+			interval := pool.StorageConfig.HealthcheckTimeout
+			if interval < 5*time.Second {
+				interval = 5 * time.Second
+			}
+			go wait.Until(func() {
+				metrics.RecordStoragePoolHealth(poolName, healthCheck() == nil)
+			}, interval, c.DrainedNotify())
+			continue
+		}
+
+		readyCheck, err := storagefactory.CreateReadyCheck(pool.StorageConfig, c.DrainedNotify())
+		if err != nil {
+			return err
+		}
+
+		healthName := "etcd-pool-" + poolName
+		readyName := "etcd-pool-readiness-" + poolName
+		if poolName == s.DefaultPoolName {
+			healthName = "etcd"
+			readyName = "etcd-readiness"
+		}
+
+		c.AddHealthChecks(healthz.NamedGroupedCheck(healthName, "etcd", func(r *http.Request) error {
+			err := healthCheck()
+			metrics.RecordStoragePoolHealth(poolName, err == nil)
+			return err
+		}))
+		c.AddReadyzChecks(healthz.NamedGroupedCheck(readyName, "etcd-readiness", func(r *http.Request) error {
+			err := readyCheck()
+			metrics.RecordStoragePoolHealth(poolName, err == nil)
+			return err
+		}))
+	}
+	return nil
+}
+
 type StorageFactoryRestOptionsFactory struct {
 	Options        EtcdOptions
 	StorageFactory serverstorage.StorageFactory
@@ -488,6 +758,9 @@ func (f *StorageFactoryRestOptionsFactory) GetRESTOptions(resource schema.GroupR
 	storageConfig, err := f.StorageFactory.NewConfig(resource, example)
 	if err != nil {
 		return generic.RESTOptions{}, fmt.Errorf("unable to find storage destination for %v, due to %v", resource, err.Error())
+	}
+	if storageConfig.RequireEncryption && !storagevalue.TransformerEncryptsOnWrite(storageConfig.Transformer) {
+		return generic.RESTOptions{}, fmt.Errorf("resource %s cannot be stored in pool %q without encryption", resource, storageConfig.PoolName)
 	}
 
 	ret := generic.RESTOptions{

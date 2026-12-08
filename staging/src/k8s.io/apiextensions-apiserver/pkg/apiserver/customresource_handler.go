@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,7 @@ import (
 	schemaobjectmeta "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/objectmeta"
 	structuralpruning "k8s.io/apiextensions-apiserver/pkg/apiserver/schema/pruning"
 	apiservervalidation "k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
+	v1client "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/typed/apiextensions/v1"
 	informers "k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions/apiextensions/v1"
 	listers "k8s.io/apiextensions-apiserver/pkg/client/listers/apiextensions/v1"
 	"k8s.io/apiextensions-apiserver/pkg/controller/establish"
@@ -75,6 +77,7 @@ import (
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericfilters "k8s.io/apiserver/pkg/server/filters"
+	apiserverstorage "k8s.io/apiserver/pkg/storage"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/util/webhook"
 	"k8s.io/apiserver/pkg/warning"
@@ -100,9 +103,11 @@ type crdHandler struct {
 	customStorage atomic.Value
 
 	crdLister listers.CustomResourceDefinitionLister
+	crdClient v1client.CustomResourceDefinitionsGetter
 
 	delegate          http.Handler
 	restOptionsGetter generic.RESTOptionsGetter
+	poolGetter        StoragePoolRESTOptionsGetter
 	admission         admission.Interface
 
 	establishingController *establish.EstablishingController
@@ -160,6 +165,9 @@ type crdInfo struct {
 	// storageVersion is the CRD version used when storing the object in etcd.
 	storageVersion string
 
+	storagePhase apiextensionsv1.CustomResourceDefinitionStoragePhase
+	storagePool  string
+
 	waitGroup *utilwaitgroup.SafeWaitGroup
 }
 
@@ -198,6 +206,9 @@ func NewCustomResourceDefinitionHandler(
 		staticOpenAPISpec:       staticOpenAPISpec,
 		maxRequestBodyBytes:     maxRequestBodyBytes,
 	}
+	if pg, ok := restOptionsGetter.(StoragePoolRESTOptionsGetter); ok {
+		ret.poolGetter = pg
+	}
 	crdInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    ret.createCustomResourceDefinition,
 		UpdateFunc: ret.updateCustomResourceDefinition,
@@ -214,6 +225,10 @@ func NewCustomResourceDefinitionHandler(
 	ret.customStorage.Store(crdStorageMap{})
 
 	return ret, nil
+}
+
+func (r *crdHandler) SetCRDClient(client v1client.CustomResourceDefinitionsGetter) {
+	r.crdClient = client
 }
 
 // watches are expected to handle storage disruption gracefully,
@@ -297,12 +312,45 @@ func (r *crdHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	terminating := !crd.DeletionTimestamp.IsZero() || apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating)
 
-	crdInfo, err := r.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	if isPendingCRD(crd) && r.crdClient != nil {
+		liveCRD, err := r.crdClient.CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			r.delegate.ServeHTTP(w, req)
+			return
+		}
+		if err != nil {
+			utilruntime.HandleError(err)
+			responsewriters.ErrorNegotiated(
+				apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
+				Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+			)
+			return
+		}
+		crd = liveCRD
+		terminating = !crd.DeletionTimestamp.IsZero() || apiextensionshelpers.IsCRDConditionTrue(crd, apiextensionsv1.Terminating)
+	}
+
+	if err := r.checkBoundPoolAvailability(crd); err != nil {
+		responsewriters.ErrorNegotiated(
+			err,
+			Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+		)
+		return
+	}
+
+	crdInfo, err := r.getOrCreateServingInfoForCRD(crd)
 	if apierrors.IsNotFound(err) {
 		r.delegate.ServeHTTP(w, req)
 		return
 	}
 	if err != nil {
+		if _, isStatus := err.(*apierrors.StatusError); isStatus {
+			responsewriters.ErrorNegotiated(
+				err,
+				Codecs, schema.GroupVersion{Group: requestInfo.APIGroup, Version: requestInfo.APIVersion}, w, req,
+			)
+			return
+		}
 		utilruntime.HandleError(err)
 		responsewriters.ErrorNegotiated(
 			apierrors.NewInternalError(fmt.Errorf("error resolving resource")),
@@ -466,7 +514,13 @@ func (r *crdHandler) createCustomResourceDefinition(obj interface{}) {
 	if !found {
 		return
 	}
-	if apiequality.Semantic.DeepEqual(&crd.Spec, oldInfo.spec) && apiequality.Semantic.DeepEqual(&crd.Status.AcceptedNames, oldInfo.acceptedNames) {
+	phase, pool := effectiveCRDStorage(crd)
+	if oldInfo.storagePhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound && phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+		return
+	}
+	if apiequality.Semantic.DeepEqual(&crd.Spec, oldInfo.spec) &&
+		apiequality.Semantic.DeepEqual(&crd.Status.AcceptedNames, oldInfo.acceptedNames) &&
+		oldInfo.storagePhase == phase && oldInfo.storagePool == pool {
 		klog.V(6).Infof("Ignoring customresourcedefinition %s create event because a storage with the same spec and accepted names exists",
 			crd.Name)
 		return
@@ -504,7 +558,13 @@ func (r *crdHandler) updateCustomResourceDefinition(oldObj, newObj interface{}) 
 	if !found {
 		return
 	}
-	if apiequality.Semantic.DeepEqual(&newCRD.Spec, oldInfo.spec) && apiequality.Semantic.DeepEqual(&newCRD.Status.AcceptedNames, oldInfo.acceptedNames) {
+	phase, pool := effectiveCRDStorage(newCRD)
+	if oldInfo.storagePhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound && phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+		return
+	}
+	if apiequality.Semantic.DeepEqual(&newCRD.Spec, oldInfo.spec) &&
+		apiequality.Semantic.DeepEqual(&newCRD.Status.AcceptedNames, oldInfo.acceptedNames) &&
+		oldInfo.storagePhase == phase && oldInfo.storagePool == pool {
 		klog.V(6).Infof("Ignoring customresourcedefinition %s update because neither spec, nor accepted names changed", oldCRD.Name)
 		return
 	}
@@ -601,38 +661,72 @@ func (r *crdHandler) destroy() {
 	}
 }
 
-// GetCustomResourceListerCollectionDeleter returns the ListerCollectionDeleter of
-// the given crd.
 func (r *crdHandler) GetCustomResourceListerCollectionDeleter(crd *apiextensionsv1.CustomResourceDefinition) (finalizer.ListerCollectionDeleter, error) {
-	info, err := r.getOrCreateServingInfoFor(crd.UID, crd.Name)
+	if isPendingCRD(crd) && r.crdClient != nil {
+		liveCRD, err := r.crdClient.CustomResourceDefinitions().Get(context.Background(), crd.Name, metav1.GetOptions{})
+		if err == nil {
+			crd = liveCRD
+		}
+	}
+	if err := r.checkBoundPoolAvailability(crd); err != nil {
+		return nil, err
+	}
+	info, err := r.getOrCreateServingInfoForCRD(crd)
 	if err != nil {
 		return nil, err
 	}
 	return info.storages[info.storageVersion].CustomResource, nil
 }
 
-// getOrCreateServingInfoFor gets the CRD serving info for the given CRD UID if the key exists in the storage map.
-// Otherwise the function fetches the up-to-date CRD using the given CRD name and creates CRD serving info.
 func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crdInfo, error) {
 	storageMap := r.customStorage.Load().(crdStorageMap)
 	if ret, ok := storageMap[uid]; ok {
 		return ret, nil
 	}
-
-	r.customStorageLock.Lock()
-	defer r.customStorageLock.Unlock()
-
-	// Get the up-to-date CRD when we have the lock, to avoid racing with updateCustomResourceDefinition.
-	// If updateCustomResourceDefinition sees an update and happens later, the storage will be deleted and
-	// we will re-create the updated storage on demand. If updateCustomResourceDefinition happens before,
-	// we make sure that we observe the same up-to-date CRD.
 	crd, err := r.crdLister.Get(name)
 	if err != nil {
 		return nil, err
 	}
+	return r.getOrCreateServingInfoForCRD(crd)
+}
+
+func (r *crdHandler) getOrCreateServingInfoForCRD(crd *apiextensionsv1.CustomResourceDefinition) (*crdInfo, error) {
+	phase, pool := effectiveCRDStorage(crd)
+	storageMap := r.customStorage.Load().(crdStorageMap)
+	if ret, ok := storageMap[crd.UID]; ok {
+		if ret.storagePhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound && phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+			return ret, nil
+		}
+		if ret.storagePhase == phase && ret.storagePool == pool &&
+			apiequality.Semantic.DeepEqual(&crd.Spec, ret.spec) &&
+			apiequality.Semantic.DeepEqual(&crd.Status.AcceptedNames, ret.acceptedNames) {
+			return ret, nil
+		}
+	}
+
+	r.customStorageLock.Lock()
+	defer r.customStorageLock.Unlock()
+
+	if listerCRD, err := r.crdLister.Get(crd.Name); err == nil && listerCRD.UID == crd.UID {
+		listerPhase, _ := effectiveCRDStorage(listerCRD)
+		if listerPhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound || phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+			if listerPhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound && phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+				crd = listerCRD
+				phase, pool = effectiveCRDStorage(crd)
+			}
+		}
+	}
+
 	storageMap = r.customStorage.Load().(crdStorageMap)
 	if ret, ok := storageMap[crd.UID]; ok {
-		return ret, nil
+		if ret.storagePhase == apiextensionsv1.CustomResourceDefinitionStoragePhaseBound && phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+			return ret, nil
+		}
+		if ret.storagePhase == phase && ret.storagePool == pool &&
+			apiequality.Semantic.DeepEqual(&crd.Spec, ret.spec) &&
+			apiequality.Semantic.DeepEqual(&crd.Status.AcceptedNames, ret.acceptedNames) {
+			return ret, nil
+		}
 	}
 
 	storageVersion, err := apiextensionshelpers.GetCRDStorageVersion(crd)
@@ -852,6 +946,43 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 
 		listKind := schema.GroupVersionKind{Group: crd.Spec.Group, Version: v.Name, Kind: crd.Status.AcceptedNames.ListKind}
 
+		var baseRESTOptionsGetter generic.RESTOptionsGetter
+		if phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending {
+			pendingBase := r.restOptionsGetter
+			if r.poolGetter != nil {
+				pendingBase = pendingDelegateRESTOptionsGetter{poolGetter: r.poolGetter}
+			}
+			listRV, _ := strconv.ParseUint(crd.ResourceVersion, 10, 64)
+			if listRV == 0 {
+				listRV = 1
+			}
+			crdName := crd.Name
+			crdUID := crd.UID
+			versionName := v.Name
+			baseRESTOptionsGetter = pendingRESTOptionsGetter{
+				delegate: pendingBase,
+				listRV:   listRV,
+				gvk:      kind,
+				bindAndGetStorage: func(ctx context.Context) (apiserverstorage.Interface, error) {
+					boundCRD, err := r.bindCRDStorage(ctx, crdName, crdUID)
+					if err != nil {
+						return nil, err
+					}
+					boundInfo, err := r.getOrCreateServingInfoForCRD(boundCRD)
+					if err != nil {
+						return nil, err
+					}
+					s, ok := boundInfo.storages[versionName]
+					if !ok {
+						return nil, fmt.Errorf("storage version %q not found for %s", versionName, crdName)
+					}
+					return s.CustomResource.Store.Storage.Storage, nil
+				},
+			}
+		} else {
+			baseRESTOptionsGetter = r.restOptionsGetterForPool(pool)
+		}
+
 		storages[v.Name], err = customresource.NewStorage(
 			resource.GroupResource(),
 			singularResource.GroupResource(),
@@ -869,7 +1000,7 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 				v.SelectableFields,
 			),
 			crdConversionRESTOptionsGetter{
-				RESTOptionsGetter:     r.restOptionsGetter,
+				RESTOptionsGetter:     baseRESTOptionsGetter,
 				converter:             safeConverter,
 				decoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: v.Name},
 				encoderVersion:        schema.GroupVersion{Group: crd.Spec.Group, Version: storageVersion},
@@ -1061,17 +1192,141 @@ func (r *crdHandler) getOrCreateServingInfoFor(uid types.UID, name string) (*crd
 		deprecated:          deprecated,
 		warnings:            warnings,
 		storageVersion:      storageVersion,
+		storagePhase:        phase,
+		storagePool:         pool,
 		waitGroup:           &utilwaitgroup.SafeWaitGroup{},
 	}
 
-	// Copy because we cannot write to storageMap without a race
-	// as it is used without locking elsewhere.
+	oldInfo := storageMap[crd.UID]
 	storageMap2 := storageMap.clone()
-
 	storageMap2[crd.UID] = ret
 	r.customStorage.Store(storageMap2)
 
+	if oldInfo != nil {
+		go r.tearDown(oldInfo)
+	}
+
 	return ret, nil
+}
+
+func isPendingCRD(crd *apiextensionsv1.CustomResourceDefinition) bool {
+	return crd != nil && crd.Status.Storage != nil && crd.Status.Storage.Phase == apiextensionsv1.CustomResourceDefinitionStoragePhasePending
+}
+
+func effectiveCRDStorage(crd *apiextensionsv1.CustomResourceDefinition) (apiextensionsv1.CustomResourceDefinitionStoragePhase, string) {
+	if crd == nil || crd.Status.Storage == nil {
+		return apiextensionsv1.CustomResourceDefinitionStoragePhaseBound, ""
+	}
+	phase := crd.Status.Storage.Phase
+	if phase == "" {
+		phase = apiextensionsv1.CustomResourceDefinitionStoragePhaseBound
+	}
+	return phase, crd.Status.Storage.Pool
+}
+
+func (r *crdHandler) isDefaultPool(pool string) bool {
+	if pool == "" {
+		return true
+	}
+	return r.poolGetter != nil && r.poolGetter.DefaultPoolName() != "" && pool == r.poolGetter.DefaultPoolName()
+}
+
+func (r *crdHandler) hasPool(pool string) bool {
+	if pool == "" {
+		return true
+	}
+	if r.poolGetter == nil {
+		return false
+	}
+	return r.poolGetter.HasPool(pool)
+}
+
+func (r *crdHandler) checkBoundPoolAvailability(crd *apiextensionsv1.CustomResourceDefinition) error {
+	phase, pool := effectiveCRDStorage(crd)
+	if phase != apiextensionsv1.CustomResourceDefinitionStoragePhaseBound {
+		return nil
+	}
+	if !utilfeature.DefaultFeatureGate.Enabled(features.CustomResourceStoragePools) {
+		if !r.isDefaultPool(pool) {
+			return apierrors.NewServiceUnavailable(fmt.Sprintf("custom resource %s is bound to storage pool %q, which requires the %s feature gate", crd.Name, pool, features.CustomResourceStoragePools))
+		}
+		return nil
+	}
+	if !r.hasPool(pool) {
+		return apierrors.NewServiceUnavailable(fmt.Sprintf("storage pool %q for %s is not configured on this apiserver", pool, crd.Name))
+	}
+	return nil
+}
+
+func (r *crdHandler) bindCRDStorage(ctx context.Context, crdName string, crdUID types.UID) (*apiextensionsv1.CustomResourceDefinition, error) {
+	if r.crdClient == nil {
+		return nil, apierrors.NewInternalError(fmt.Errorf("CRD client not configured for binding storage pool on %s", crdName))
+	}
+	for {
+		current, err := r.crdClient.CustomResourceDefinitions().Get(ctx, crdName, metav1.GetOptions{})
+		if err != nil {
+			return nil, err
+		}
+		if current.UID != crdUID {
+			return nil, apierrors.NewNotFound(schema.GroupResource{Group: apiextensionsv1.GroupName, Resource: "customresourcedefinitions"}, crdName)
+		}
+		if !isPendingCRD(current) {
+			if err := r.checkBoundPoolAvailability(current); err != nil {
+				return nil, err
+			}
+			return current, nil
+		}
+
+		targetPool := ""
+		if utilfeature.DefaultFeatureGate.Enabled(features.CustomResourceStoragePools) {
+			targetPool = current.Status.Storage.Pool
+			if !r.hasPool(targetPool) {
+				return nil, apierrors.NewServiceUnavailable(fmt.Sprintf("storage pool %q for %s is not configured on this apiserver", targetPool, crdName))
+			}
+			gr := schema.GroupResource{Group: current.Spec.Group, Resource: current.Status.AcceptedNames.Plural}
+			if r.poolGetter != nil && r.poolGetter.PoolRequiresEncryption(targetPool) && !r.poolGetter.IsResourceEncrypted(gr) {
+				return nil, apierrors.NewForbidden(gr, "", fmt.Errorf("storage pool %q requires encryption for resource %s", targetPool, gr))
+			}
+		}
+
+		updated := current.DeepCopy()
+		updated.Status.Storage = &apiextensionsv1.CustomResourceDefinitionStorageStatus{
+			Pool:  targetPool,
+			Phase: apiextensionsv1.CustomResourceDefinitionStoragePhaseBound,
+		}
+		boundCRD, err := r.crdClient.CustomResourceDefinitions().UpdateStatus(ctx, updated, metav1.UpdateOptions{})
+		if apierrors.IsConflict(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return boundCRD, nil
+	}
+}
+
+func (r *crdHandler) restOptionsGetterForPool(pool string) generic.RESTOptionsGetter {
+	if pool == "" || r.poolGetter == nil {
+		return r.restOptionsGetter
+	}
+	return poolScopedRESTOptionsGetter{poolGetter: r.poolGetter, pool: pool}
+}
+
+type poolScopedRESTOptionsGetter struct {
+	poolGetter StoragePoolRESTOptionsGetter
+	pool       string
+}
+
+func (g poolScopedRESTOptionsGetter) GetRESTOptions(resource schema.GroupResource, example runtime.Object) (generic.RESTOptions, error) {
+	return g.poolGetter.GetRESTOptionsForPool(g.pool, resource, example)
+}
+
+type pendingDelegateRESTOptionsGetter struct {
+	poolGetter StoragePoolRESTOptionsGetter
+}
+
+func (g pendingDelegateRESTOptionsGetter) GetRESTOptions(resource schema.GroupResource, example runtime.Object) (generic.RESTOptions, error) {
+	return g.poolGetter.GetPendingRESTOptions(resource, example)
 }
 
 // getStatusResetFields returns the reset fields which include all versions for the status subresource of the CRD.

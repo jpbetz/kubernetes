@@ -77,6 +77,11 @@ func (in CustomResourceDefinitionStatus) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in CustomResourceDefinitionStorageStatus) OpenAPIModelName() string {
+	return "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionStorageStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in CustomResourceDefinitionVersion) OpenAPIModelName() string {
 	return "io.k8s.apiextensions-apiserver.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionVersion"
 }

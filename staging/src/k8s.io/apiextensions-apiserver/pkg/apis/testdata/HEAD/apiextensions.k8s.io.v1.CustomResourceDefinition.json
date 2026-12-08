@@ -219,6 +219,10 @@
     "storedVersions": [
       "storedVersionsValue"
     ],
-    "observedGeneration": 4
+    "observedGeneration": 4,
+    "storage": {
+      "pool": "poolValue",
+      "phase": "phaseValue"
+    }
   }
 }

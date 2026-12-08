@@ -331,6 +331,18 @@ message CustomResourceDefinitionStatus {
   // +featureGate=CRDObservedGenerationTracking
   // +optional
   optional int64 observedGeneration = 4;
+
+  // +featureGate=CustomResourceStoragePools
+  // +optional
+  optional CustomResourceDefinitionStorageStatus storage = 5;
+}
+
+message CustomResourceDefinitionStorageStatus {
+  // +optional
+  optional string pool = 1;
+
+  // +optional
+  optional string phase = 2;
 }
 
 // CustomResourceDefinitionVersion describes a version for CRD.

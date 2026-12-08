@@ -27,6 +27,7 @@ import (
 	apiextensionsfuzzer "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/fuzzer"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/install"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsv1alpha1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1alpha1"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
@@ -38,6 +39,7 @@ import (
 
 var groups = []runtime.SchemeBuilder{
 	apiextensionsv1.SchemeBuilder,
+	apiextensionsv1alpha1.SchemeBuilder,
 	apiextensionsv1beta1.SchemeBuilder,
 }
 
@@ -115,6 +117,9 @@ func TestRoundtripToUnstructured(t *testing.T) {
 			apiextensionsv1.SchemeGroupVersion.WithKind("CreateOptions"),
 			apiextensionsv1.SchemeGroupVersion.WithKind("PatchOptions"),
 			apiextensionsv1.SchemeGroupVersion.WithKind("UpdateOptions"),
+			apiextensionsv1alpha1.SchemeGroupVersion.WithKind("CreateOptions"),
+			apiextensionsv1alpha1.SchemeGroupVersion.WithKind("PatchOptions"),
+			apiextensionsv1alpha1.SchemeGroupVersion.WithKind("UpdateOptions"),
 			apiextensionsv1beta1.SchemeGroupVersion.WithKind("CreateOptions"),
 			apiextensionsv1beta1.SchemeGroupVersion.WithKind("PatchOptions"),
 			apiextensionsv1beta1.SchemeGroupVersion.WithKind("UpdateOptions"),

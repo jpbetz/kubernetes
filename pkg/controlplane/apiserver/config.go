@@ -75,6 +75,7 @@ type Extra struct {
 
 	APIResourceConfigSource serverstorage.APIResourceConfigSource
 	StorageFactory          serverstorage.StorageFactory
+	StoragePoolTracker      *serverstorage.StoragePoolTracker
 	EventTTL                time.Duration
 
 	EnableLogsSupport bool
@@ -204,6 +205,7 @@ func BuildGenericConfig(
 		s.Etcd.StorageConfig.Transport.EgressLookup = genericConfig.EgressSelector.Lookup
 	}
 	s.Etcd.StorageConfig.Transport.TracerProvider = genericConfig.TracerProvider
+	s.Etcd.SetPoolTransportHooks(s.Etcd.StorageConfig.Transport)
 
 	storageFactoryConfig := kubeapiserver.NewStorageFactoryConfigEffectiveVersion(genericConfig.EffectiveVersion)
 	storageFactoryConfig.APIResourceConfig = genericConfig.MergedResourceConfig
@@ -327,6 +329,10 @@ func CreateConfig(
 			CoordinatedLeadershipRenewDeadline: opts.CoordinatedLeadershipRenewDeadline,
 			CoordinatedLeadershipRetryPeriod:   opts.CoordinatedLeadershipRetryPeriod,
 		},
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools) && opts.Etcd != nil && len(opts.Etcd.StoragePools) > 0 {
+		config.StoragePoolTracker = serverstorage.NewStoragePoolTracker(opts.Etcd.DefaultPoolName, opts.Etcd.StoragePools)
 	}
 
 	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.UnknownVersionInteroperabilityProxy) {

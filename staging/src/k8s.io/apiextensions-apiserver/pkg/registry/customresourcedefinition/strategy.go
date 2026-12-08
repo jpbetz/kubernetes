@@ -34,7 +34,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/cel/environment"
+	"k8s.io/apiserver/pkg/endpoints/request"
+	genericfeatures "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/names"
@@ -46,10 +49,15 @@ import (
 type strategy struct {
 	runtime.ObjectTyper
 	names.NameGenerator
+	initialPoolResolver func(group, plural string) string
 }
 
 func NewStrategy(typer runtime.ObjectTyper) strategy {
-	return strategy{typer, names.SimpleNameGenerator}
+	return strategy{ObjectTyper: typer, NameGenerator: names.SimpleNameGenerator}
+}
+
+func NewStrategyWithInitialPoolResolver(typer runtime.ObjectTyper, resolver func(group, plural string) string) strategy {
+	return strategy{ObjectTyper: typer, NameGenerator: names.SimpleNameGenerator, initialPoolResolver: resolver}
 }
 
 func (strategy) NamespaceScoped() bool {
@@ -72,7 +80,7 @@ func (strategy) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
 }
 
 // PrepareForCreate clears the status of a CustomResourceDefinition before creation.
-func (strategy) PrepareForCreate(ctx context.Context, obj runtime.Object) {
+func (s strategy) PrepareForCreate(ctx context.Context, obj runtime.Object) {
 	crd := obj.(*apiextensions.CustomResourceDefinition)
 	crd.Status = apiextensions.CustomResourceDefinitionStatus{}
 	crd.Generation = 1
@@ -83,6 +91,16 @@ func (strategy) PrepareForCreate(ctx context.Context, obj runtime.Object) {
 				crd.Status.StoredVersions = append(crd.Status.StoredVersions, v.Name)
 			}
 			break
+		}
+	}
+	if utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools) {
+		var pool string
+		if s.initialPoolResolver != nil {
+			pool = s.initialPoolResolver(crd.Spec.Group, crd.Spec.Names.Plural)
+		}
+		crd.Status.Storage = &apiextensions.CustomResourceDefinitionStorageStatus{
+			Pool:  pool,
+			Phase: apiextensions.CustomResourceDefinitionStoragePhasePending,
 		}
 	}
 	dropDisabledFields(crd, nil)
@@ -306,10 +324,30 @@ func (statusStrategy) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
 	return fields
 }
 
+type storageStatusUpdateKeyType struct{}
+
+func WithStorageStatusUpdate(ctx context.Context) context.Context {
+	return context.WithValue(ctx, storageStatusUpdateKeyType{}, true)
+}
+
+func canUpdateStorageStatus(ctx context.Context) bool {
+	if allowed, _ := ctx.Value(storageStatusUpdateKeyType{}).(bool); allowed {
+		return true
+	}
+	if u, ok := request.UserFrom(ctx); ok && u != nil && u.GetName() == user.APIServerUser {
+		return true
+	}
+	return false
+}
+
 func (statusStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
 	newObj := obj.(*apiextensions.CustomResourceDefinition)
 	oldObj := old.(*apiextensions.CustomResourceDefinition)
 	newObj.Spec = oldObj.Spec
+
+	if !canUpdateStorageStatus(ctx) {
+		newObj.Status.Storage = oldObj.Status.Storage.DeepCopy()
+	}
 
 	// Status updates are for only for updating status, not objectmeta.
 	metav1.ResetObjectMetaForStatus(&newObj.ObjectMeta, &newObj.ObjectMeta)

@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured/unstructuredscheme"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/cbor"
 	"k8s.io/apimachinery/pkg/runtime/serializer/recognizer"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -40,6 +41,7 @@ import (
 	genericregistry "k8s.io/apiserver/pkg/registry/generic"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	genericoptions "k8s.io/apiserver/pkg/server/options"
+	serverstorage "k8s.io/apiserver/pkg/server/storage"
 	storagevalue "k8s.io/apiserver/pkg/storage/value"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	flowcontrolrequest "k8s.io/apiserver/pkg/util/flowcontrol/request"
@@ -98,7 +100,13 @@ func (o CustomResourceDefinitionsServerOptions) Validate() error {
 
 // Complete fills in missing options.
 func (o *CustomResourceDefinitionsServerOptions) Complete() error {
-	return o.ServerRunOptions.Complete()
+	if err := o.ServerRunOptions.Complete(); err != nil {
+		return err
+	}
+	if o.RecommendedOptions != nil && o.RecommendedOptions.Etcd != nil {
+		return o.RecommendedOptions.Etcd.Complete()
+	}
+	return nil
 }
 
 // Config returns an apiextensions-apiserver configuration.
@@ -131,10 +139,6 @@ func (o CustomResourceDefinitionsServerOptions) Config() (*apiserver.Config, err
 	return config, nil
 }
 
-// NewCRDRESTOptionsGetter create a RESTOptionsGetter for CustomResources.
-//
-// Avoid messing with anything outside of changes to StorageConfig as that
-// may lead to unexpected behavior when the options are applied.
 func NewCRDRESTOptionsGetter(etcdOptions genericoptions.EtcdOptions, resourceTransformers storagevalue.ResourceTransformers, tracker flowcontrolrequest.StorageObjectCountTracker) genericregistry.RESTOptionsGetter {
 	ucbor := cbor.NewSerializer(unstructuredscheme.NewUnstructuredCreator(), unstructuredscheme.NewUnstructuredObjectTyper())
 
@@ -143,20 +147,113 @@ func NewCRDRESTOptionsGetter(etcdOptions genericoptions.EtcdOptions, resourceTra
 		encoder = ucbor
 	}
 
-	etcdOptionsCopy := etcdOptions
-	etcdOptionsCopy.StorageConfig.Codec = runtime.NewCodec(
+	crdCodec := runtime.NewCodec(
 		encoder,
-		// Whether the feature gate is enabled or disabled, the decoder must be able to
-		// recognize any resources stored using the CBOR encoder.
 		recognizer.NewDecoder(
 			ucbor,
 			unstructured.UnstructuredJSONScheme,
 		),
 	)
-	etcdOptionsCopy.StorageConfig.StorageObjectCountTracker = tracker
-	etcdOptionsCopy.WatchCacheSizes = nil // this control is not provided for custom resources
 
-	return etcdOptions.CreateRESTOptionsGetter(&genericoptions.SimpleStorageFactory{StorageConfig: etcdOptionsCopy.StorageConfig}, resourceTransformers)
+	makeGetter := func(etcdOpts genericoptions.EtcdOptions) genericregistry.RESTOptionsGetter {
+		etcdOpts.StorageConfig.Codec = crdCodec
+		etcdOpts.StorageConfig.StorageObjectCountTracker = tracker
+		etcdOpts.WatchCacheSizes = nil
+		return etcdOpts.CreateRESTOptionsGetter(&genericoptions.SimpleStorageFactory{StorageConfig: etcdOpts.StorageConfig}, resourceTransformers)
+	}
+
+	defaultGetter := makeGetter(etcdOptions)
+	pendingOpts := etcdOptions
+	pendingOpts.StorageConfig.RequireEncryption = false
+	pendingGetter := makeGetter(pendingOpts)
+
+	poolGetters := make(map[string]genericregistry.RESTOptionsGetter, len(etcdOptions.StoragePools))
+	pools := make(map[string]serverstorage.StoragePool, len(etcdOptions.StoragePools))
+	for name, pool := range etcdOptions.StoragePools {
+		poolOpts := etcdOptions
+		poolOpts.StorageConfig = pool.StorageConfig
+		poolGetters[name] = makeGetter(poolOpts)
+		pools[name] = pool
+	}
+
+	var poolTracker *serverstorage.StoragePoolTracker
+	if len(pools) > 0 {
+		poolTracker = serverstorage.NewStoragePoolTracker(etcdOptions.DefaultPoolName, pools)
+	}
+
+	return &crdPoolRESTOptionsGetter{
+		defaultGetter:        defaultGetter,
+		pendingGetter:        pendingGetter,
+		defaultPoolName:      etcdOptions.DefaultPoolName,
+		poolGetters:          poolGetters,
+		pools:                pools,
+		resourceTransformers: resourceTransformers,
+		poolTracker:          poolTracker,
+	}
+}
+
+type crdPoolRESTOptionsGetter struct {
+	defaultGetter        genericregistry.RESTOptionsGetter
+	pendingGetter        genericregistry.RESTOptionsGetter
+	defaultPoolName      string
+	poolGetters          map[string]genericregistry.RESTOptionsGetter
+	pools                map[string]serverstorage.StoragePool
+	resourceTransformers storagevalue.ResourceTransformers
+	poolTracker          *serverstorage.StoragePoolTracker
+}
+
+var _ apiserver.StoragePoolRESTOptionsGetter = &crdPoolRESTOptionsGetter{}
+
+func (g *crdPoolRESTOptionsGetter) GetRESTOptions(resource schema.GroupResource, example runtime.Object) (genericregistry.RESTOptions, error) {
+	return g.defaultGetter.GetRESTOptions(resource, example)
+}
+
+func (g *crdPoolRESTOptionsGetter) GetPendingRESTOptions(resource schema.GroupResource, example runtime.Object) (genericregistry.RESTOptions, error) {
+	return g.pendingGetter.GetRESTOptions(resource, example)
+}
+
+func (g *crdPoolRESTOptionsGetter) GetRESTOptionsForPool(pool string, resource schema.GroupResource, example runtime.Object) (genericregistry.RESTOptions, error) {
+	if pool == "" || (g.defaultPoolName != "" && pool == g.defaultPoolName) {
+		return g.defaultGetter.GetRESTOptions(resource, example)
+	}
+	getter, ok := g.poolGetters[pool]
+	if !ok {
+		return genericregistry.RESTOptions{}, fmt.Errorf("storage pool %q is not configured", pool)
+	}
+	return getter.GetRESTOptions(resource, example)
+}
+
+func (g *crdPoolRESTOptionsGetter) DefaultPoolName() string {
+	return g.defaultPoolName
+}
+
+func (g *crdPoolRESTOptionsGetter) HasPool(pool string) bool {
+	if pool == "" {
+		return true
+	}
+	if g.defaultPoolName != "" && pool == g.defaultPoolName {
+		return true
+	}
+	_, ok := g.pools[pool]
+	return ok
+}
+
+func (g *crdPoolRESTOptionsGetter) PoolRequiresEncryption(pool string) bool {
+	if pool == "" {
+		pool = g.defaultPoolName
+	}
+	if p, ok := g.pools[pool]; ok {
+		return p.RequireEncryption
+	}
+	return false
+}
+
+func (g *crdPoolRESTOptionsGetter) IsResourceEncrypted(resource schema.GroupResource) bool {
+	return storagevalue.IsResourceEncrypted(g.resourceTransformers, resource)
+}
+
+func (g *crdPoolRESTOptionsGetter) StoragePoolTracker() *serverstorage.StoragePoolTracker {
+	return g.poolTracker
 }
 
 type serviceResolver struct {

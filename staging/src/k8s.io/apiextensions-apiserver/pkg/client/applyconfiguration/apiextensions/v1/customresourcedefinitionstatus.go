@@ -36,7 +36,8 @@ type CustomResourceDefinitionStatusApplyConfiguration struct {
 	// Versions may not be removed from `spec.versions` while they exist in this list.
 	StoredVersions []string `json:"storedVersions,omitempty"`
 	// The generation observed by the CRD controller.
-	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
+	ObservedGeneration *int64                                                   `json:"observedGeneration,omitempty"`
+	Storage            *CustomResourceDefinitionStorageStatusApplyConfiguration `json:"storage,omitempty"`
 }
 
 // CustomResourceDefinitionStatusApplyConfiguration constructs a declarative configuration of the CustomResourceDefinitionStatus type for use with
@@ -81,5 +82,13 @@ func (b *CustomResourceDefinitionStatusApplyConfiguration) WithStoredVersions(va
 // If called multiple times, the ObservedGeneration field is set to the value of the last call.
 func (b *CustomResourceDefinitionStatusApplyConfiguration) WithObservedGeneration(value int64) *CustomResourceDefinitionStatusApplyConfiguration {
 	b.ObservedGeneration = &value
+	return b
+}
+
+// WithStorage sets the Storage field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Storage field is set to the value of the last call.
+func (b *CustomResourceDefinitionStatusApplyConfiguration) WithStorage(value *CustomResourceDefinitionStorageStatusApplyConfiguration) *CustomResourceDefinitionStatusApplyConfiguration {
+	b.Storage = value
 	return b
 }

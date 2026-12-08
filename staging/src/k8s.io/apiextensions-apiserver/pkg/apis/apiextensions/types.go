@@ -378,6 +378,24 @@ type CustomResourceDefinitionStatus struct {
 	// +featureGate=CRDObservedGenerationTracking
 	// +optional
 	ObservedGeneration int64
+
+	// +featureGate=CustomResourceStoragePools
+	// +optional
+	Storage *CustomResourceDefinitionStorageStatus
+}
+
+type CustomResourceDefinitionStoragePhase string
+
+const (
+	CustomResourceDefinitionStoragePhasePending CustomResourceDefinitionStoragePhase = "Pending"
+	CustomResourceDefinitionStoragePhaseBound   CustomResourceDefinitionStoragePhase = "Bound"
+)
+
+type CustomResourceDefinitionStorageStatus struct {
+	// +optional
+	Pool string
+	// +optional
+	Phase CustomResourceDefinitionStoragePhase
 }
 
 // CustomResourceCleanupFinalizer is the name of the finalizer which will delete instances of

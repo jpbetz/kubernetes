@@ -26,7 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	genericfeatures "k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/registry/rest"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 )
 
 var metaDocs = metav1.ObjectMeta{}.SwaggerDoc()
@@ -39,6 +41,8 @@ type crdConvertor struct{}
 func (c *crdConvertor) ConvertToTable(ctx context.Context, obj runtime.Object, tableOpts runtime.Object) (*metav1.Table, error) {
 	table := &metav1.Table{}
 
+	showStoragePool := utilfeature.DefaultFeatureGate.Enabled(genericfeatures.CustomResourceStoragePools)
+
 	if opt, _ := tableOpts.(*metav1.TableOptions); opt == nil || !opt.NoHeaders {
 		table.ColumnDefinitions = []metav1.TableColumnDefinition{
 			{Name: "Name", Type: "string", Format: "name", Description: metaDocs["name"]},
@@ -49,6 +53,11 @@ func (c *crdConvertor) ConvertToTable(ctx context.Context, obj runtime.Object, t
 			{Name: "Kind", Type: "string", Priority: 1, Description: "CustomResource kind"},
 			{Name: "ShortNames", Type: "string", Priority: 1, Description: "Short names"},
 			{Name: "Established", Type: "boolean", Priority: 1, Description: "Established status"},
+		}
+		if showStoragePool {
+			table.ColumnDefinitions = append(table.ColumnDefinitions, metav1.TableColumnDefinition{
+				Name: "StoragePool", Type: "string", Priority: 1, Description: "Storage pool",
+			})
 		}
 	}
 
@@ -68,18 +77,22 @@ func (c *crdConvertor) ConvertToTable(ctx context.Context, obj runtime.Object, t
 
 		shortNames := strings.Join(cr.Spec.Names.ShortNames, ",")
 
+		cells := []interface{}{
+			cr.Name,
+			string(cr.Spec.Scope),
+			strings.Join(versions, ","),
+			cr.CreationTimestamp.Time.UTC().Format(time.RFC3339),
+			cr.Spec.Group,
+			cr.Spec.Names.Kind,
+			shortNames,
+			isEstablished(cr),
+		}
+		if showStoragePool {
+			cells = append(cells, storagePoolLabel(cr))
+		}
 		table.Rows = append(table.Rows, metav1.TableRow{
 			Object: runtime.RawExtension{Object: cr},
-			Cells: []interface{}{
-				cr.Name,
-				string(cr.Spec.Scope),
-				strings.Join(versions, ","),
-				cr.CreationTimestamp.Time.UTC().Format(time.RFC3339),
-				cr.Spec.Group,
-				cr.Spec.Names.Kind,
-				shortNames,
-				isEstablished(cr),
-			},
+			Cells:  cells,
 		})
 	}
 
@@ -116,4 +129,11 @@ func isEstablished(crd *apiextensions.CustomResourceDefinition) bool {
 		}
 	}
 	return false
+}
+
+func storagePoolLabel(crd *apiextensions.CustomResourceDefinition) string {
+	if crd.Status.Storage == nil || crd.Status.Storage.Pool == "" {
+		return "default"
+	}
+	return crd.Status.Storage.Pool
 }

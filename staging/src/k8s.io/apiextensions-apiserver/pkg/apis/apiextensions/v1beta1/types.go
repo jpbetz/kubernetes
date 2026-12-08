@@ -424,6 +424,24 @@ type CustomResourceDefinitionStatus struct {
 	// +featureGate=CRDObservedGenerationTracking
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty" protobuf:"varint,4,opt,name=observedGeneration"`
+
+	// +featureGate=CustomResourceStoragePools
+	// +optional
+	Storage *CustomResourceDefinitionStorageStatus `json:"storage,omitempty" protobuf:"bytes,5,opt,name=storage"`
+}
+
+type CustomResourceDefinitionStoragePhase string
+
+const (
+	CustomResourceDefinitionStoragePhasePending CustomResourceDefinitionStoragePhase = "Pending"
+	CustomResourceDefinitionStoragePhaseBound   CustomResourceDefinitionStoragePhase = "Bound"
+)
+
+type CustomResourceDefinitionStorageStatus struct {
+	// +optional
+	Pool string `json:"pool,omitempty" protobuf:"bytes,1,opt,name=pool"`
+	// +optional
+	Phase CustomResourceDefinitionStoragePhase `json:"phase,omitempty" protobuf:"bytes,2,opt,name=phase,casttype=CustomResourceDefinitionStoragePhase"`
 }
 
 // CustomResourceCleanupFinalizer is the name of the finalizer which will delete instances of

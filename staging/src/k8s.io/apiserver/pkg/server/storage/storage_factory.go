@@ -19,7 +19,9 @@ package storage
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -70,6 +72,8 @@ type DefaultStorageFactory struct {
 
 	Overrides map[schema.GroupResource]groupResourceOverrides
 
+	Pools map[string]StoragePool
+
 	DefaultResourcePrefixes map[schema.GroupResource]string
 
 	// DefaultMediaType is the media type used to store resources. If it is not set, "application/json" is used.
@@ -95,7 +99,8 @@ type groupResourceOverrides struct {
 	// These are merged on top of the StorageConfig when requesting the storage.Interface for a given GroupResource
 	etcdLocation []string
 	// etcdPrefix is the base location for a GroupResource.
-	etcdPrefix string
+	etcdPrefix  string
+	storagePool *StoragePool
 	// etcdResourcePrefix is the location to use to store a particular type under the `etcdPrefix` location
 	// If empty, the default mapping is used.  If the default mapping doesn't contain an entry, it will use
 	// the ToLowered name of the resource, not including the group.
@@ -117,6 +122,22 @@ type groupResourceOverrides struct {
 
 // Apply overrides the provided config and options if the override has a value in that position
 func (o groupResourceOverrides) Apply(config *storagebackend.Config, options *StorageCodecConfig) {
+	if o.storagePool != nil {
+		poolCfg := o.storagePool.StorageConfig
+		config.Type = poolCfg.Type
+		config.Prefix = poolCfg.Prefix
+		config.Transport.ServerList = poolCfg.Transport.ServerList
+		config.Transport.KeyFile = poolCfg.Transport.KeyFile
+		config.Transport.CertFile = poolCfg.Transport.CertFile
+		config.Transport.TrustedCAFile = poolCfg.Transport.TrustedCAFile
+		config.CompactionInterval = poolCfg.CompactionInterval
+		config.DBMetricPollInterval = poolCfg.DBMetricPollInterval
+		config.HealthcheckTimeout = poolCfg.HealthcheckTimeout
+		config.ReadycheckTimeout = poolCfg.ReadycheckTimeout
+		config.LeaseManagerConfig = poolCfg.LeaseManagerConfig
+		config.PoolName = o.storagePool.Name
+		config.RequireEncryption = o.storagePool.RequireEncryption
+	}
 	if len(o.etcdLocation) > 0 {
 		config.Transport.ServerList = o.etcdLocation
 	}
@@ -170,6 +191,48 @@ func (s *DefaultStorageFactory) SetEtcdLocation(groupResource schema.GroupResour
 	overrides := s.Overrides[groupResource]
 	overrides.etcdLocation = location
 	s.Overrides[groupResource] = overrides
+}
+
+func (s *DefaultStorageFactory) AddStoragePool(pool StoragePool) {
+	if s.Pools == nil {
+		s.Pools = map[string]StoragePool{}
+	}
+	s.Pools[pool.Name] = pool
+}
+
+func (s *DefaultStorageFactory) SetStoragePool(groupResource schema.GroupResource, pool StoragePool) {
+	s.AddStoragePool(pool)
+	poolCopy := pool
+	overrides := s.Overrides[groupResource]
+	overrides.storagePool = &poolCopy
+	s.Overrides[groupResource] = overrides
+}
+
+func (s *DefaultStorageFactory) ValidateCohabitatingPools() error {
+	checked := sets.New[schema.GroupResource]()
+	for gr, override := range s.Overrides {
+		if len(override.cohabitatingResources) == 0 || checked.Has(gr) {
+			continue
+		}
+		var expectedPool string
+		var firstResource schema.GroupResource
+		for i, cohab := range override.cohabitatingResources {
+			checked.Insert(cohab)
+			poolName := s.StorageConfig.PoolName
+			if cohabOverride, ok := s.Overrides[cohab]; ok && cohabOverride.storagePool != nil {
+				poolName = cohabOverride.storagePool.Name
+			}
+			if i == 0 {
+				expectedPool = poolName
+				firstResource = cohab
+				continue
+			}
+			if poolName != expectedPool {
+				return fmt.Errorf("cohabitating resources %s (pool %q) and %s (pool %q) must be assigned to the same storage pool", firstResource, expectedPool, cohab, poolName)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *DefaultStorageFactory) SetEtcdPrefix(groupResource schema.GroupResource, prefix string) {
@@ -275,6 +338,21 @@ func (s *DefaultStorageFactory) NewConfig(groupResource schema.GroupResource, ex
 
 // Configs implements StorageFactory.
 func (s *DefaultStorageFactory) Configs() []storagebackend.Config {
+	if len(s.Pools) > 0 {
+		names := make([]string, 0, len(s.Pools))
+		for name := range s.Pools {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		result := make([]storagebackend.Config, 0, len(names))
+		for _, name := range names {
+			cfg := s.StorageConfig
+			pool := s.Pools[name]
+			groupResourceOverrides{storagePool: &pool}.Apply(&cfg, &StorageCodecConfig{})
+			result = append(result, cfg)
+		}
+		return result
+	}
 	return configs(s.StorageConfig, s.Overrides)
 }
 

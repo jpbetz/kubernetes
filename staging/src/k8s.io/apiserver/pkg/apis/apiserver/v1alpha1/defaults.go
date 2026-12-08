@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 )
@@ -39,5 +40,26 @@ func SetDefaults_WebhookConfiguration(obj *WebhookConfiguration) {
 	}
 	if obj.CacheUnauthorizedRequests == nil {
 		obj.CacheUnauthorizedRequests = ptr.To(true)
+	}
+}
+
+func SetDefaults_EtcdPoolConfig(obj *EtcdPoolConfig) {
+	if obj.Prefix == "" {
+		obj.Prefix = "/registry"
+	}
+	if obj.CompactionInterval == nil {
+		obj.CompactionInterval = &metav1.Duration{Duration: 5 * time.Minute}
+	}
+	if obj.HealthcheckTimeout == nil {
+		obj.HealthcheckTimeout = &metav1.Duration{Duration: 2 * time.Second}
+	}
+	if obj.ReadycheckTimeout == nil {
+		obj.ReadycheckTimeout = &metav1.Duration{Duration: 2 * time.Second}
+	}
+	if obj.DBMetricPollInterval == nil {
+		obj.DBMetricPollInterval = &metav1.Duration{Duration: 30 * time.Second}
+	}
+	if obj.LeaseReuseDurationSeconds == nil {
+		obj.LeaseReuseDurationSeconds = ptr.To[int64](60)
 	}
 }

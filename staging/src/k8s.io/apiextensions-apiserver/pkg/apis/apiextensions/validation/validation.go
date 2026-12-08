@@ -290,6 +290,7 @@ func ValidateCustomResourceDefinitionStoredVersions(storedVersions []string, ver
 func ValidateUpdateCustomResourceDefinitionStatus(ctx context.Context, obj, oldObj *apiextensions.CustomResourceDefinition) field.ErrorList {
 	allErrs := genericvalidation.ValidateObjectMetaDeclaratively(ctx, operation.Update, &obj.ObjectMeta, &oldObj.ObjectMeta, false, nil, field.NewPath("metadata"), utilfeature.DefaultFeatureGate.Enabled(features.DeclarativeValidationBeta))
 	allErrs = append(allErrs, ValidateCustomResourceDefinitionStatus(&obj.Status, field.NewPath("status"))...)
+	allErrs = append(allErrs, validateCustomResourceDefinitionStorageStatusUpdate(obj.Status.Storage, oldObj.Status.Storage, field.NewPath("status", "storage"))...)
 	return allErrs
 }
 
@@ -780,6 +781,7 @@ func hasIdenticalPerVersionColumns(versions []apiextensions.CustomResourceDefini
 func ValidateCustomResourceDefinitionStatus(status *apiextensions.CustomResourceDefinitionStatus, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, ValidateCustomResourceDefinitionNames(&status.AcceptedNames, fldPath.Child("acceptedNames"))...)
+	allErrs = append(allErrs, validateCustomResourceDefinitionStorageStatus(status.Storage, fldPath.Child("storage"))...)
 	return allErrs
 }
 

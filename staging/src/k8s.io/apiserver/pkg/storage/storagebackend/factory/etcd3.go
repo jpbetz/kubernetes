@@ -452,6 +452,22 @@ func startCompactorOnce(c storagebackend.TransportConfig, interval time.Duration
 	}, nil
 }
 
+func getETCD3ClusterID(ctx context.Context, c storagebackend.Config) (uint64, error) {
+	client, err := newETCD3Client(c.Transport)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = client.Close() }()
+	resp, err := client.Client.Get(ctx, path.Join("/", c.Prefix, "health"))
+	if err != nil {
+		return 0, err
+	}
+	if resp.Header == nil {
+		return 0, fmt.Errorf("missing etcd response header")
+	}
+	return resp.Header.ClusterId, nil
+}
+
 func newETCD3Storage(c storagebackend.ConfigForResource, newFunc, newListFunc func() runtime.Object, reverseKeyFunc storage.ReverseKeyFunc, resourcePrefix string) (storage.Interface, DestroyFunc, error) {
 	compactor, stopCompactor, err := startCompactorOnce(c.Transport, c.CompactionInterval)
 	if err != nil {
@@ -484,6 +500,9 @@ func newETCD3Storage(c storagebackend.ConfigForResource, newFunc, newListFunc fu
 		stopCompactor()
 		_ = client.Close()
 		return nil, nil, err
+	}
+	if c.PoolName != "" {
+		store.SetPoolName(c.PoolName)
 	}
 	var once sync.Once
 	destroyFunc := func() {

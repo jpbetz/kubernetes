@@ -257,6 +257,13 @@ func (c completedConfig) New(name string, delegationTarget genericapiserver.Dele
 		return nil
 	})
 
+	if c.Extra.StoragePoolTracker != nil {
+		s.GenericAPIServer.AddPostStartHookOrDie("start-storage-pool-tracker", func(hookContext genericapiserver.PostStartHookContext) error {
+			c.Extra.StoragePoolTracker.Start(hookContext.Done())
+			return nil
+		})
+	}
+
 	if utilfeature.DefaultFeatureGate.Enabled(apiserverfeatures.APIServerIdentity) {
 		leaseName := s.GenericAPIServer.APIServerID
 		holderIdentity := s.GenericAPIServer.APIServerID + "_" + string(uuid.NewUUID())
@@ -273,7 +280,7 @@ func (c completedConfig) New(name string, delegationTarget genericapiserver.Dele
 			leaseName,
 			metav1.NamespaceSystem,
 			// TODO: receive identity label value as a parameter when post start hook is moved to generic apiserver.
-			labelAPIServerHeartbeatFunc(name, peeraddress),
+			labelAPIServerHeartbeatFunc(name, peeraddress, c.Extra.StoragePoolTracker),
 		)
 		s.GenericAPIServer.AddPostStartHookOrDie("start-kube-apiserver-identity-lease-controller", func(hookContext genericapiserver.PostStartHookContext) error {
 			return controller.Start(hookContext.Done())
@@ -307,7 +314,7 @@ func (c completedConfig) New(name string, delegationTarget genericapiserver.Dele
 	return s, nil
 }
 
-func labelAPIServerHeartbeatFunc(identity string, peeraddress string) lease.ProcessLeaseFunc {
+func labelAPIServerHeartbeatFunc(identity string, peeraddress string, poolTracker *serverstorage.StoragePoolTracker) lease.ProcessLeaseFunc {
 	return func(lease *coordinationapiv1.Lease) error {
 		if lease.Labels == nil {
 			lease.Labels = map[string]string{}
@@ -332,6 +339,11 @@ func labelAPIServerHeartbeatFunc(identity string, peeraddress string) lease.Proc
 		if utilfeature.DefaultFeatureGate.Enabled(apiserverfeatures.UnknownVersionInteroperabilityProxy) {
 			if peeraddress != "" {
 				lease.Annotations[apiv1.AnnotationPeerAdvertiseAddress] = peeraddress
+			}
+		}
+		if utilfeature.DefaultFeatureGate.Enabled(apiserverfeatures.CustomResourceStoragePools) && poolTracker != nil {
+			if val, err := poolTracker.PublishedPoolsAnnotation(context.Background()); err == nil && val != "" {
+				lease.Annotations[serverstorage.AnnotationStoragePools] = val
 			}
 		}
 		return nil

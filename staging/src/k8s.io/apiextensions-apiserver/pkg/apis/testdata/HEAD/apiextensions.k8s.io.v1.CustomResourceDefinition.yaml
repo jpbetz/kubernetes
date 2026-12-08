@@ -162,5 +162,8 @@ status:
     status: statusValue
     type: typeValue
   observedGeneration: 4
+  storage:
+    phase: phaseValue
+    pool: poolValue
   storedVersions:
   - storedVersionsValue

@@ -94,6 +94,7 @@ type watcher struct {
 	reverseKeyFunc           storageKeyReverseFunc
 	objectType               string
 	groupResource            schema.GroupResource
+	poolName                 string
 	versioner                storage.Versioner
 	transformer              value.Transformer
 	getCurrentStorageRV      func(context.Context) (uint64, error)
@@ -345,7 +346,7 @@ func (wc *watchChan) syncPaginated() error {
 	for {
 		startTime := time.Now()
 		getResp, err = wc.watcher.client.KV.Get(wc.ctx, preparedKey, opts...)
-		metrics.RecordEtcdRequest(metricsOp, wc.watcher.groupResource, err, startTime)
+		metrics.RecordEtcdRequestWithPool(metricsOp, wc.watcher.groupResource, wc.watcher.poolName, err, startTime)
 		if err != nil {
 			return interpretListError(err, true, preparedKey, wc.key)
 		}
@@ -397,7 +398,7 @@ func (wc *watchChan) syncStreamRecursive() error {
 		if grpcstatus.Code(err) == grpccodes.Unimplemented {
 			return
 		}
-		metrics.RecordEtcdRequest("listStream", wc.watcher.groupResource, err, startTime)
+		metrics.RecordEtcdRequestWithPool("listStream", wc.watcher.groupResource, wc.watcher.poolName, err, startTime)
 	}()
 
 	var initialRev int64

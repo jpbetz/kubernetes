@@ -1002,6 +1002,10 @@ func (r *resourceTransformer) TransformToStorage(ctx context.Context, data []byt
 	return r.transformer().TransformToStorage(ctx, data, dataCtx)
 }
 
+func (r *resourceTransformer) EncryptsOnWrite() bool {
+	return storagevalue.TransformerEncryptsOnWrite(r.transformer())
+}
+
 func (r *resourceTransformer) transformer() storagevalue.Transformer {
 	return transformerFromOverrides(r.transformTracker.Load().(*transformTracker).transformerOverrides, r.resource)
 }
@@ -1068,6 +1072,10 @@ func (l *requestInfoTransformer) TransformFromStorage(ctx context.Context, data 
 
 func (l *requestInfoTransformer) TransformToStorage(ctx context.Context, data []byte, dataCtx storagevalue.Context) ([]byte, error) {
 	return l.delegate.TransformToStorage(l.withBaseValueCtx(ctx), data, dataCtx)
+}
+
+func (l *requestInfoTransformer) EncryptsOnWrite() bool {
+	return storagevalue.TransformerEncryptsOnWrite(l.delegate)
 }
 
 func (l *requestInfoTransformer) withBaseValueCtx(ctx context.Context) context.Context {

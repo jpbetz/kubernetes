@@ -98,6 +98,15 @@ type store struct {
 	resourceSizeEstimator *resourceSizeEstimator
 
 	metricsTracker *metrics.EtcdMetricsTracker
+	poolName       string
+}
+
+func (s *store) SetPoolName(pool string) {
+	s.poolName = pool
+	if s.watcher != nil {
+		s.watcher.poolName = pool
+	}
+	s.metricsTracker = metrics.NewEtcdMetricsTrackerWithPool(s.groupResource, pool)
 }
 
 var _ storage.Interface = (*store)(nil)
@@ -342,7 +351,7 @@ func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object,
 
 	startTime := time.Now()
 	txnResp, err := s.client.Kubernetes.OptimisticPut(ctx, preparedKey, newData, 0, kubernetes.PutOptions{LeaseID: lease})
-	metrics.RecordEtcdRequest("create", s.groupResource, txnError(txnResp.Succeeded, err), startTime)
+	metrics.RecordEtcdRequestWithPool("create", s.groupResource, s.poolName, txnError(txnResp.Succeeded, err), startTime)
 	if err != nil {
 		span.AddEvent("Txn call failed", attribute.String("err", err.Error()))
 		return err
@@ -461,7 +470,7 @@ func (s *store) conditionalDelete(
 		txnResp, err := s.client.Kubernetes.OptimisticDelete(ctx, key, origState.rev, kubernetes.DeleteOptions{
 			GetOnFailure: true,
 		})
-		metrics.RecordEtcdRequest("delete", s.groupResource, txnError(txnResp.Succeeded, err), startTime)
+		metrics.RecordEtcdRequestWithPool("delete", s.groupResource, s.poolName, txnError(txnResp.Succeeded, err), startTime)
 		if err != nil {
 			return err
 		}
@@ -624,7 +633,7 @@ func (s *store) GuaranteedUpdate(
 			GetOnFailure: true,
 			LeaseID:      lease,
 		})
-		metrics.RecordEtcdRequest("update", s.groupResource, txnError(txnResp.Succeeded, err), startTime)
+		metrics.RecordEtcdRequestWithPool("update", s.groupResource, s.poolName, txnError(txnResp.Succeeded, err), startTime)
 		if err != nil {
 			span.AddEvent("Txn call failed", attribute.String("err", err.Error()))
 			return err
@@ -682,7 +691,7 @@ func (s *store) Stats(ctx context.Context) (storage.Stats, error) {
 		return storage.Stats{}, err
 	}
 	count, err := s.client.Kubernetes.Count(ctx, prefix, kubernetes.CountOptions{})
-	metrics.RecordEtcdRequest("listWithCount", s.groupResource, err, startTime)
+	metrics.RecordEtcdRequestWithPool("listWithCount", s.groupResource, s.poolName, err, startTime)
 	if err != nil {
 		return storage.Stats{}, err
 	}
@@ -726,7 +735,7 @@ func (s *store) getKeys(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	resp, err := s.client.KV.Get(ctx, prefix, clientv3.WithPrefix(), clientv3.WithKeysOnly())
-	metrics.RecordEtcdRequest("listOnlyKeys", s.groupResource, err, startTime)
+	metrics.RecordEtcdRequestWithPool("listOnlyKeys", s.groupResource, s.poolName, err, startTime)
 	if err != nil {
 		return nil, err
 	}
@@ -750,7 +759,7 @@ func (s *store) GetCurrentResourceVersion(ctx context.Context) (uint64, error) {
 
 	startTime := time.Now()
 	getResp, err := s.client.Kubernetes.Get(ctx, preparedKey, kubernetes.GetOptions{})
-	metrics.RecordEtcdRequest("getCurrentResourceVersion", s.groupResource, err, startTime)
+	metrics.RecordEtcdRequestWithPool("getCurrentResourceVersion", s.groupResource, s.poolName, err, startTime)
 	if err != nil {
 		return 0, err
 	}
@@ -979,7 +988,7 @@ func (s *store) streamChunks(ctx context.Context, keyPrefix string, withRev, lim
 	return func(yield func(listChunk, error) bool) {
 		var err error
 		defer func() {
-			metrics.RecordEtcdRequest("listStream", s.groupResource, err, startTime)
+			metrics.RecordEtcdRequestWithPool("listStream", s.groupResource, s.poolName, err, startTime)
 		}()
 		if err = streamErr; err != nil {
 			yield(listChunk{}, s.listReadError(ctx, err, withRev, paging, continueKey, keyPrefix))
@@ -1101,13 +1110,13 @@ func (s *store) getList(ctx context.Context, keyPrefix string, recursive bool, o
 	startTime := time.Now()
 	if recursive {
 		resp, err = s.client.Kubernetes.List(ctx, keyPrefix, options)
-		metrics.RecordEtcdRequest("list", s.groupResource, err, startTime)
+		metrics.RecordEtcdRequestWithPool("list", s.groupResource, s.poolName, err, startTime)
 	} else {
 		var getResp kubernetes.GetResponse
 		getResp, err = s.client.Kubernetes.Get(ctx, keyPrefix, kubernetes.GetOptions{
 			Revision: options.Revision,
 		})
-		metrics.RecordEtcdRequest("get", s.groupResource, err, startTime)
+		metrics.RecordEtcdRequestWithPool("get", s.groupResource, s.poolName, err, startTime)
 		if getResp.KV != nil {
 			resp.Kvs = []*mvccpb.KeyValue{getResp.KV}
 			resp.Count = 1
@@ -1185,7 +1194,7 @@ func (s *store) getCurrentState(ctx context.Context, verb, key string, v reflect
 	return func() (*objState, error) {
 		startTime := time.Now()
 		getResp, err := s.client.Kubernetes.Get(ctx, key, kubernetes.GetOptions{})
-		metrics.RecordEtcdRequest(verb, s.groupResource, err, startTime)
+		metrics.RecordEtcdRequestWithPool(verb, s.groupResource, s.poolName, err, startTime)
 		if err != nil {
 			return nil, err
 		}
