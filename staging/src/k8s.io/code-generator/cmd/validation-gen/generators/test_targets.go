@@ -30,6 +30,8 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/code-generator/cmd/validation-gen/util"
 	"k8s.io/code-generator/cmd/validation-gen/validators"
 	"k8s.io/gengo/v2/generator"
 	"k8s.io/gengo/v2/namer"
@@ -39,13 +41,14 @@ import (
 // Package symbols referenced in emitted test fixtures. fmtPkgSymbols (shared
 // with validation.go) covers Fprintln.
 var (
-	schemaPkg               = "k8s.io/apimachinery/pkg/runtime/schema"
-	schemaPkgSymbols        = mkPkgNames(schemaPkg, "GroupVersionKind")
-	osPkgSymbols            = mkPkgNames("os", "Stderr", "Exit")
-	testingSymbols          = mkPkgNames("testing", "M")
-	runtimeTestPkg          = "k8s.io/apimachinery/pkg/test/coverage"
-	runtimeRegisterSymbols  = mkPkgNames(runtimeTestPkg, "RegisterDeclaredRules", "FieldRules")
-	runtimeAssertCovSymbols = mkPkgNames(runtimeTestPkg, "AssertDeclarativeCoverage")
+	schemaPkg                  = "k8s.io/apimachinery/pkg/runtime/schema"
+	schemaPkgSymbols           = mkPkgNames(schemaPkg, "GroupVersionKind")
+	osPkgSymbols               = mkPkgNames("os", "Stderr", "Exit")
+	testingSymbols             = mkPkgNames("testing", "M")
+	runtimeTestPkg             = "k8s.io/apimachinery/pkg/test/coverage"
+	runtimeRegisterSymbols     = mkPkgNames(runtimeTestPkg, "RegisterDeclaredRules", "FieldRules")
+	runtimeRegisterDropSymbols = mkPkgNames(runtimeTestPkg, "RegisterDeclaredDropFields", "FieldDropRules", "DropFieldRule", "DropFieldOption")
+	runtimeAssertCovSymbols    = mkPkgNames(runtimeTestPkg, "AssertDeclarativeCoverage")
 )
 
 // apiVersionRe matches Kubernetes-style API versions: v1, v1alpha1, v2beta3.
@@ -59,16 +62,40 @@ type rule struct {
 	Origin    string
 }
 
+// dropRule is one declared +k8s:dropField rule for coverage fixtures.
+type dropRule struct {
+	Subresource        string
+	Options            []validators.DropOption
+	Immutable          bool
+	AtomicListAncestor bool
+}
+
+func (d dropRule) optionsKey() string {
+	parts := make([]string, len(d.Options))
+	for i, o := range d.Options {
+		if o.Enabled {
+			parts[i] = o.Option
+		} else {
+			parts[i] = "!" + o.Option
+		}
+	}
+	return strings.Join(parts, "&&")
+}
+
 // fieldRules maps field path → declared rules for a single Kind.
 type fieldRules map[string][]rule
+
+// fieldDropRules maps field path → declared drop-field rules for a single Kind.
+type fieldDropRules map[string][]dropRule
 
 // report is one GVK's declared rules. Used as in-memory scaffolding while
 // emitting per-Kind test fixtures; not serialized.
 type report struct {
-	Group   string
-	Version string
-	Kind    string
-	Rules   fieldRules
+	Group     string
+	Version   string
+	Kind      string
+	Rules     fieldRules
+	DropRules fieldDropRules
 }
 
 // allowlistEntry filters a declared rule out of coverage fixture generation.
@@ -126,11 +153,25 @@ func filterReports(reports []*report, allowlist []allowlistEntry) []*report {
 				filtered[path] = append(filtered[path], rule)
 			}
 		}
-		if len(filtered) == 0 {
+		filteredDrops := fieldDropRules{}
+		for path, drs := range r.DropRules {
+			for _, dr := range drs {
+				if slices.ContainsFunc(allowlist, func(e allowlistEntry) bool {
+					if len(dr.Options) == 1 && e.matches(r.Group, r.Version, r.Kind, path, rule{ErrorType: "DropField", Origin: dr.Options[0].Option}) {
+						return true
+					}
+					return e.matches(r.Group, r.Version, r.Kind, path, rule{ErrorType: "DropField", Origin: dr.optionsKey()})
+				}) {
+					continue
+				}
+				filteredDrops[path] = append(filteredDrops[path], dr)
+			}
+		}
+		if len(filtered) == 0 && len(filteredDrops) == 0 {
 			continue
 		}
 		out = append(out, &report{
-			Group: r.Group, Version: r.Version, Kind: r.Kind, Rules: filtered,
+			Group: r.Group, Version: r.Version, Kind: r.Kind, Rules: filtered, DropRules: filteredDrops,
 		})
 	}
 	return out
@@ -201,44 +242,97 @@ func (g *coverageTestGen) Filter(*generator.Context, *types.Type) bool { return 
 
 func emitRegisterDeclaredRules(sw *generator.SnippetWriter, c *generator.Context, reports []*report) {
 	for _, r := range reports {
+		hasRules := len(r.Rules) > 0
+		hasDropRules := len(r.DropRules) > 0
+		if !hasRules && !hasDropRules {
+			continue
+		}
 		args := generator.Args{
 			"schema":  mkSymbolArgs(c, schemaPkgSymbols),
 			"runtime": mkSymbolArgs(c, runtimeRegisterSymbols),
+			"drop":    mkSymbolArgs(c, runtimeRegisterDropSymbols),
 			"group":   strconv.Quote(r.Group),
 			"version": strconv.Quote(r.Version),
 			"kind":    strconv.Quote(r.Kind),
 		}
 		sw.Do("func init() {\n", nil)
-		sw.Do("    $.runtime.RegisterDeclaredRules|raw$(\n", args)
-		sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
-		sw.Do("        $.runtime.FieldRules|raw${\n", args)
+		if hasRules {
+			sw.Do("    $.runtime.RegisterDeclaredRules|raw$(\n", args)
+			sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
+			sw.Do("        $.runtime.FieldRules|raw${\n", args)
 
-		paths := make([]string, 0, len(r.Rules))
-		for p := range r.Rules {
-			paths = append(paths, p)
-		}
-		slices.Sort(paths)
-		for _, path := range paths {
-			rules := slices.Clone(r.Rules[path])
-			slices.SortFunc(rules, func(a, b rule) int {
-				if c := cmp.Compare(a.ErrorType, b.ErrorType); c != 0 {
-					return c
-				}
-				return cmp.Compare(a.Origin, b.Origin)
-			})
-			sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
-			for _, r := range rules {
-				ruleArgs := generator.Args{"errorType": strconv.Quote(r.ErrorType)}
-				if r.Origin != "" {
-					ruleArgs["origin"] = strconv.Quote(r.Origin)
-					sw.Do("                {ErrorType: $.errorType$, Origin: $.origin$},\n", ruleArgs)
-				} else {
-					sw.Do("                {ErrorType: $.errorType$},\n", ruleArgs)
-				}
+			paths := make([]string, 0, len(r.Rules))
+			for p := range r.Rules {
+				paths = append(paths, p)
 			}
-			sw.Do("            },\n", nil)
+			slices.Sort(paths)
+			for _, path := range paths {
+				rules := slices.Clone(r.Rules[path])
+				slices.SortFunc(rules, func(a, b rule) int {
+					if c := cmp.Compare(a.ErrorType, b.ErrorType); c != 0 {
+						return c
+					}
+					return cmp.Compare(a.Origin, b.Origin)
+				})
+				sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
+				for _, r := range rules {
+					ruleArgs := generator.Args{"errorType": strconv.Quote(r.ErrorType)}
+					if r.Origin != "" {
+						ruleArgs["origin"] = strconv.Quote(r.Origin)
+						sw.Do("                {ErrorType: $.errorType$, Origin: $.origin$},\n", ruleArgs)
+					} else {
+						sw.Do("                {ErrorType: $.errorType$},\n", ruleArgs)
+					}
+				}
+				sw.Do("            },\n", nil)
+			}
+			sw.Do("        },\n    )\n", nil)
 		}
-		sw.Do("        },\n    )\n}\n\n", nil)
+		if hasDropRules {
+			sw.Do("    $.drop.RegisterDeclaredDropFields|raw$(\n", args)
+			sw.Do("        $.schema.GroupVersionKind|raw${Group: $.group$, Version: $.version$, Kind: $.kind$},\n", args)
+			sw.Do("        $.drop.FieldDropRules|raw${\n", args)
+
+			paths := make([]string, 0, len(r.DropRules))
+			for p := range r.DropRules {
+				paths = append(paths, p)
+			}
+			slices.Sort(paths)
+			for _, path := range paths {
+				drs := slices.Clone(r.DropRules[path])
+				slices.SortFunc(drs, func(a, b dropRule) int {
+					if c := cmp.Compare(a.Subresource, b.Subresource); c != 0 {
+						return c
+					}
+					return cmp.Compare(a.optionsKey(), b.optionsKey())
+				})
+				sw.Do("            $.path$: {\n", generator.Args{"path": strconv.Quote(path)})
+				for _, dr := range drs {
+					var optParts []string
+					for _, opt := range dr.Options {
+						optParts = append(optParts, fmt.Sprintf("{Option: %s, Enabled: %t}", strconv.Quote(opt.Option), opt.Enabled))
+					}
+					drArgs := generator.Args{
+						"drop":        mkSymbolArgs(c, runtimeRegisterDropSymbols),
+						"subresource": strconv.Quote(dr.Subresource),
+						"opts":        strings.Join(optParts, ", "),
+						"immutable":   dr.Immutable,
+						"atomic":      dr.AtomicListAncestor,
+					}
+					sw.Do("                {Subresource: $.subresource$, Options: []$.drop.DropFieldOption|raw${$.opts$}", drArgs)
+					if dr.Immutable {
+						sw.Do(", Immutable: true", nil)
+					}
+					if dr.AtomicListAncestor {
+						sw.Do(", AtomicListAncestor: true", nil)
+					}
+					sw.Do("},\n", nil)
+				}
+				sw.Do("            },\n", nil)
+			}
+			sw.Do("        },\n    )\n", nil)
+		}
+		sw.Do("}\n\n", nil)
 	}
 }
 
@@ -284,7 +378,7 @@ func (g *coverageTestGen) Init(c *generator.Context, w io.Writer) error {
 // collectReports appends a *report into groupKindReports for each
 // Kind in pkg with at least one declared rule. Records all packages; testTargets
 // filters out non-API packages (empty Version) at emit time.
-func collectReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscoverer, groupKindReports map[schema.GroupKind][]*report) {
+func collectReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscoverer, groupKindReports map[schema.GroupKind][]*report, tagPrefix string, includeDropFields bool) {
 	// Derive (group, version) from the input package:
 	//   group:   the GroupName const if defined (the established API
 	//            convention); otherwise the package path as a fallback.
@@ -303,16 +397,21 @@ func collectReports(pkg *types.Package, rootTypes []*types.Type, td *typeDiscove
 
 	for _, t := range rootTypes {
 		rules := collectRules(td.typeNodes[t])
-		if len(rules) == 0 {
+		var dropRules fieldDropRules
+		if includeDropFields {
+			dropRules = collectDropFieldRules(td.typeNodes[t], tagPrefix)
+		}
+		if len(rules) == 0 && len(dropRules) == 0 {
 			continue
 		}
 		kind := t.Name.Name
 		gk := schema.GroupKind{Group: group, Kind: kind}
 		groupKindReports[gk] = append(groupKindReports[gk], &report{
-			Group:   group,
-			Version: version,
-			Kind:    kind,
-			Rules:   rules,
+			Group:     group,
+			Version:   version,
+			Kind:      kind,
+			Rules:     rules,
+			DropRules: dropRules,
 		})
 	}
 }
@@ -494,4 +593,157 @@ func joinPath(base, seg string) string {
 		return base + seg
 	}
 	return base + "." + seg
+}
+
+// collectDropFieldRules walks node's type tree and returns declared
+// +k8s:dropField rules partitioned by subresource and annotated with whether
+// non-alpha immutability applies under the same option condition or the field sits
+// under an atomic list.
+func collectDropFieldRules(node *typeNode, tagPrefix string) fieldDropRules {
+	if node == nil || node.valueType == nil {
+		return nil
+	}
+	rules := fieldDropRules{}
+	seen := map[*typeNode]bool{}
+
+	supported := supportedSubresourceTags(tagPrefix, node.valueType)
+	sub, isSubresource := isSubresourceTag(tagPrefix, node.valueType)
+	baseSubresource := "/"
+	hasStatusSubresource := false
+	if isSubresource {
+		baseSubresource = sub
+	} else {
+		hasStatusSubresource = supported.Has("/status")
+	}
+
+	var walkNode func(*typeNode, string, string, bool, bool, bool)
+	var walkChild func(*childNode, string, string, bool, bool, bool)
+
+	walkNode = func(n *typeNode, path, subresource string, skipElem, atomicAncestor, selfAtomicSlice bool) {
+		if n == nil || seen[n] || n.valueType == nil || n.typeValidations.OpaqueType {
+			return
+		}
+		seen[n] = true
+		defer delete(seen, n)
+
+		skipElem = skipElem || n.typeValidations.OpaqueValType
+		for _, fld := range n.fields {
+			name := fld.jsonName
+			if name == "" && path == "" {
+				name = fld.name
+			}
+			fldSub := subresource
+			if path == "" && hasStatusSubresource && fld.name == "Status" {
+				fldSub = "/status"
+			}
+			fldAtomic := false
+			if fld.childType != nil && util.NativeType(fld.childType).Kind == types.Slice {
+				childName := fld.name
+				if fld.jsonName != "" {
+					childName = fld.jsonName
+				}
+				fldPath := field.NewPath(n.valueType.Name.String()).Child(childName).String()
+				fldAtomic = validators.ListSemantic(fldPath, fld.childType) == "atomic"
+			}
+			walkChild(fld, joinPath(path, name), fldSub, skipElem, atomicAncestor, fldAtomic)
+		}
+		if n.elem != nil && !skipElem {
+			elemAtomic := atomicAncestor || selfAtomicSlice
+			if n.valueType.Kind == types.Slice && validators.ListSemantic("", n.valueType) == "atomic" {
+				elemAtomic = true
+			}
+			walkChild(n.elem, joinPath(path, "[*]"), subresource, false, elemAtomic, false)
+		}
+		if n.underlying != nil {
+			walkChild(n.underlying, path, subresource, skipElem, atomicAncestor, selfAtomicSlice)
+		}
+	}
+
+	walkChild = func(c *childNode, path, subresource string, skipElem, atomicAncestor, selfAtomicSlice bool) {
+		if c == nil {
+			return
+		}
+		if len(c.fieldValidations.DropFieldRules) > 0 {
+			immOptSets := collectImmutableOptionSets(c)
+			for _, dr := range c.fieldValidations.DropFieldRules {
+				imm := false
+				for _, optSet := range immOptSets {
+					if isDropOptionSubset(optSet, dr.Options) {
+						imm = true
+						break
+					}
+				}
+				rules[path] = append(rules[path], dropRule{
+					Subresource:        subresource,
+					Options:            dr.Options,
+					Immutable:          imm,
+					AtomicListAncestor: atomicAncestor,
+				})
+			}
+		}
+		if c.fieldValidations.OpaqueType {
+			return
+		}
+		skipElem = skipElem || c.fieldValidations.OpaqueValType
+		walkNode(c.node, path, subresource, skipElem, atomicAncestor, selfAtomicSlice)
+	}
+
+	walkNode(node, "", baseSubresource, false, false, false)
+	return rules
+}
+
+func collectImmutableOptionSets(c *childNode) [][]validators.DropOption {
+	var out [][]validators.DropOption
+	var walkFn func(validators.FunctionGen, []validators.DropOption)
+	walkFn = func(fg validators.FunctionGen, cur []validators.DropOption) {
+		if fg.StabilityLevel == validators.ValidationStabilityLevelAlpha {
+			return
+		}
+		if fg.TagName == "ifEnabled" || fg.TagName == "ifDisabled" {
+			if len(fg.Args) >= 3 {
+				optName, ok1 := fg.Args[0].(string)
+				optEnabled, ok2 := fg.Args[1].(bool)
+				wf, ok3 := fg.Args[2].(validators.WrapperFunction)
+				if ok1 && ok2 && ok3 {
+					next := append(slices.Clone(cur), validators.DropOption{Option: optName, Enabled: optEnabled})
+					walkFn(wf.Function, next)
+					return
+				}
+			}
+		}
+		for _, e := range fg.Emits {
+			if e.Type == field.ErrorTypeInvalid && e.Origin == "immutable" && e.PathFragment == "" {
+				out = append(out, cur)
+				return
+			}
+		}
+		for _, arg := range fg.Args {
+			switch a := arg.(type) {
+			case validators.WrapperFunction:
+				walkFn(a.Function, cur)
+			case validators.MultiWrapperFunction:
+				for _, child := range a.Functions {
+					walkFn(child, cur)
+				}
+			}
+		}
+	}
+	for _, fn := range c.fieldValidations.Functions {
+		walkFn(fn, nil)
+	}
+	if c.node != nil {
+		for _, fn := range c.node.typeValidations.Functions {
+			walkFn(fn, nil)
+		}
+	}
+	return out
+}
+
+func isDropOptionSubset(sub, sup []validators.DropOption) bool {
+	for _, s := range sub {
+		if !slices.Contains(sup, s) {
+			return false
+		}
+	}
+	return true
 }

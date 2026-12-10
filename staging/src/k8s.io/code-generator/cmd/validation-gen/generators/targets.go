@@ -557,14 +557,19 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 						var reports []*report
 						for _, t := range rootTypes {
 							rules := collectRules(td.typeNodes[t])
-							if len(rules) == 0 {
+							var dropRules fieldDropRules
+							if args.DropFieldsOutputFile != "" {
+								dropRules = collectDropFieldRules(td.typeNodes[t], prefix)
+							}
+							if len(rules) == 0 && len(dropRules) == 0 {
 								continue
 							}
 							reports = append(reports, &report{
-								Group:   pkg.Path,
-								Version: pkg.Name,
-								Kind:    t.Name.Name,
-								Rules:   rules,
+								Group:     pkg.Path,
+								Version:   pkg.Name,
+								Kind:      t.Name.Name,
+								Rules:     rules,
+								DropRules: dropRules,
 							})
 						}
 						if len(reports) > 0 {
@@ -581,7 +586,7 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 		// package generated from the same input has identical rules, so counting
 		// it too would double-list the version for the Kind.
 		if args.TestOutputRoot != "" && registerThisPkg {
-			collectReports(typesPkg, rootTypes, td, groupKindReports)
+			collectReports(typesPkg, rootTypes, td, groupKindReports, prefix, args.DropFieldsOutputFile != "")
 		}
 	}
 

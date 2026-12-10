@@ -89,16 +89,22 @@ func RecordObservedRules(gvk schema.GroupVersionKind, errs field.ErrorList) {
 }
 
 // AssertDeclarativeCoverage returns nil if every rule registered via
-// RegisterDeclaredRules was observed at least once during this test process;
+// RegisterDeclaredRules was observed at least once and every drop-field rule
+// registered via RegisterDeclaredDropFields observed all required outcomes;
 // otherwise an error listing the uncovered rules.
 func AssertDeclarativeCoverage() error {
 	rulesMu.Lock()
 	uncovered := declared.Difference(observed).UnsortedList()
 	rulesMu.Unlock()
+	dropErr := AssertDropFieldCoverage()
 	if len(uncovered) == 0 {
-		return nil
+		return dropErr
 	}
-	return fmt.Errorf("%d uncovered declarative-validation rules:\n%s", len(uncovered), formatUncovered(uncovered))
+	valErr := fmt.Errorf("%d uncovered declarative-validation rules:\n%s", len(uncovered), formatUncovered(uncovered))
+	if dropErr == nil {
+		return valErr
+	}
+	return fmt.Errorf("%v\n%v", valErr, dropErr)
 }
 
 // formatUncovered renders uncovered rules grouped by GVK, one rule per line.

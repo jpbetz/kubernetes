@@ -48,9 +48,9 @@ import (
 // to also be used as a scheme builder.
 // Must only be used with tests that perform all registration before calls to validate.
 type Scheme struct {
-	validationFuncs       map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
-	dropFieldInfoByType   map[reflect.Type]dropFieldInfo
-	registrationErrors    field.ErrorList
+	validationFuncs     map[reflect.Type]func(ctx context.Context, op operation.Operation, object, oldObject interface{}) field.ErrorList
+	dropFieldInfoByType map[reflect.Type]dropFieldInfo
+	registrationErrors  field.ErrorList
 }
 
 type dropFieldInfo struct {
@@ -80,7 +80,10 @@ func (s *Scheme) AddDropFieldFuncs(srcType any, gates []string, drop func(op ope
 // DropDisabledFields runs the registered field-dropping function for object.
 func (s *Scheme) DropDisabledFields(op operation.Operation, object, oldObject any) {
 	if info, ok := s.dropFieldInfoByType[reflect.TypeOf(object)]; ok && info.drop != nil {
+		gvk := gvkForObject(object)
+		obs := coverage.BeginDropFieldObservation(gvk, op.Request.SubresourcePath(), op.Options, op.Type, object, oldObject)
 		info.drop(op, object, oldObject)
+		obs.Finish(object, nil)
 	}
 }
 
@@ -90,7 +93,10 @@ func (s *Scheme) Validate(ctx context.Context, options map[string]bool, object a
 		return s.registrationErrors // short circuit with registration errors if any are present
 	}
 	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
-		return fn(ctx, operation.Operation{Type: operation.Create, Request: operation.Request{Subresources: subresources}, Options: options}, object, nil)
+		op := operation.Operation{Type: operation.Create, Request: operation.Request{Subresources: subresources}, Options: options}
+		errs := fn(ctx, op, object, nil)
+		coverage.RecordObservedRules(gvkForObject(object), errs)
+		return errs
 	}
 	return nil
 }
@@ -101,9 +107,23 @@ func (s *Scheme) ValidateUpdate(ctx context.Context, options map[string]bool, ob
 		return s.registrationErrors // short circuit with registration errors if any are present
 	}
 	if fn, ok := s.validationFuncs[reflect.TypeOf(object)]; ok {
-		return fn(ctx, operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}, Options: options}, object, oldObject)
+		op := operation.Operation{Type: operation.Update, Request: operation.Request{Subresources: subresources}, Options: options}
+		errs := fn(ctx, op, object, oldObject)
+		gvk := gvkForObject(object)
+		coverage.RecordObservedRules(gvk, errs)
+		coverage.RecordObservedDropFieldValidation(gvk, op.Request.SubresourcePath(), options, operation.Update, oldObject, errs)
+		return errs
 	}
 	return nil
+}
+
+func gvkForObject(object any) schema.GroupVersionKind {
+	rt := reflect.TypeOf(object)
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	pkgName := strings.Split(rt.String(), ".")[0]
+	return schema.GroupVersionKind{Group: rt.PkgPath(), Version: pkgName, Kind: rt.Name()}
 }
 
 // Register adds a scheme setup function to the list.
@@ -396,20 +416,8 @@ func (v *ValidationTester) ExpectMatches(matcher field.ErrorMatcher, expected fi
 }
 
 func (v *ValidationTester) validate() field.ErrorList {
-	var errs field.ErrorList
 	if v.isUpdate {
-		errs = v.s.ValidateUpdate(context.Background(), v.options, v.value, v.oldValue, v.subresources...)
-	} else {
-		errs = v.s.Validate(context.Background(), v.options, v.value, v.subresources...)
+		return v.s.ValidateUpdate(context.Background(), v.options, v.value, v.oldValue, v.subresources...)
 	}
-
-	rt := reflect.TypeOf(v.value)
-	for rt.Kind() == reflect.Pointer {
-		rt = rt.Elem()
-	}
-	pkgName := strings.Split(rt.String(), ".")[0]
-	gvk := schema.GroupVersionKind{Group: rt.PkgPath(), Version: pkgName, Kind: rt.Name()}
-	coverage.RecordObservedRules(gvk, errs)
-
-	return errs
+	return v.s.Validate(context.Background(), v.options, v.value, v.subresources...)
 }
